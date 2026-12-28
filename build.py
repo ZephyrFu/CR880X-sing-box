@@ -64,14 +64,34 @@ def sing_source():
     return source('github.com/sagernet/sing-box@v1.14.11', 'h1:B53RE6YlE/JDj0vIPJQOVgg/sHCg2pn0LvWb+BCNhsw=')
 
 
+SHARED = [ROOT / 'router' / name for name in ('links.go', 'subscriptions.go')]
+
+
+def panel_sources(src, work):
+    server = src / 'experimental/clashapi/server.go'
+    code = server.read_text()
+    hook = 'r.Use(authentication(options.Secret))'
+    if code.count(hook) != 1:
+        raise ValueError('Unexpected Clash API authentication group')
+    code = code.replace(hook, hook + '\n\t\tr.Handle("/crproxy/subscriptions", SubscriptionHandler(ctx, options))')
+    code += '\nvar SubscriptionHandler func(context.Context, option.ClashAPIOptions) http.Handler\n'
+    module = shutil.copytree(src, work / 'sing-box', copy_function=shutil.copyfile)
+    (module / server.relative_to(src)).write_text(code)
+    files = [ROOT / 'sing-lite.go', ROOT / 'panel.go', ROOT / 'router/manager.go', *SHARED]
+    return module, [shutil.copyfile(f, work / f.name) for f in files]
+
+
 def sing_box(panel=False):
     src = sing_source()
     tags = ',with_quic,with_utls,http2legacy,badlinkname,tfogo_checklinkname0'
-    if panel:
-        tags += ',with_clash_api'
-    build(src, 'sing-box-panel' if panel else 'sing-box', ROOT / 'sing-lite.go', tags,
-          '-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.11',
-          extra_sources=[ROOT / 'panel.go'] if panel else [])
+    with tempfile.TemporaryDirectory() as work:
+        files = [ROOT / 'sing-lite.go']
+        if panel:
+            tags += ',with_clash_api'
+            src, files = panel_sources(src, Path(work))
+        build(src, 'sing-box-panel' if panel else 'sing-box', files[0], tags,
+              '-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.11',
+              files[1:])
 
 
 def zashboard():
@@ -85,6 +105,8 @@ def zashboard():
         shutil.copyfile(ROOT / 'SetupPage.vue', src / 'src/views/SetupPage.vue')
         (src / 'src/main.ts').rename(src / 'src/dashboard.ts')
         shutil.copyfile(ROOT / 'login-guard.ts', src / 'src/main.ts')
+        from zashboard import integrate
+        integrate(src)
         subprocess.run(['corepack', 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts'],
                        cwd=src, check=True)
         subprocess.run(['corepack', 'pnpm', 'run', 'build:no-fonts'], cwd=src, check=True)
@@ -115,7 +137,8 @@ def release(directory, base_url):
         (out / 'templates.json').write_text(json.dumps(templates, sort_keys=True))
         subprocess.run(['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath',
                         '-ldflags', '-s -w -buildid=', '-o', out.resolve() / 'configure',
-                        ROOT / 'router/configure.go'], cwd=sing_source(), env=ENV, check=True)
+                        ROOT / 'router/configure.go', *SHARED],
+                       cwd=sing_source(), env=ENV, check=True)
         downloads = []
         for path in sorted(out.iterdir()):
             digest = hashlib.sha256(path.read_bytes()).hexdigest()

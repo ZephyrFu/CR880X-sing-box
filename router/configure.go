@@ -1,157 +1,116 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
-	"unicode"
-	"unicode/utf8"
 
-	"golang.org/x/term"
+	"golang.org/x/sys/unix"
 )
 
-type object = map[string]any
-
-func parseLink(line string, index int) (object, error) {
-	invalid := errors.New("仅支持 HY2 或 VLESS WS+TLS，请检查地址、参数及证书设置")
-	u, err := url.Parse(line)
-	if err != nil || u.Hostname() == "" || u.User.Username() == "" || (u.Path != "" && u.Path != "/") {
-		return nil, invalid
-	}
-	port, err := strconv.ParseUint(u.Port(), 10, 16)
-	if err != nil || port == 0 {
-		return nil, invalid
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, invalid
-	}
-	for _, values := range q {
-		if len(values) != 1 || !utf8.ValidString(values[0]) || strings.IndexFunc(values[0], unicode.IsControl) >= 0 {
-			return nil, invalid
+func readInput(reader *bufio.Reader) (string, error) {
+	var text strings.Builder
+	var block, continued, overflow bool
+	for {
+		line, more, err := reader.ReadLine()
+		if err != nil {
+			return "", errors.New("读取终端失败")
 		}
-	}
-	take := func(key, fallback string) string {
-		value := q.Get(key)
-		q.Del(key)
-		if value == "" {
-			return fallback
+		if !block && !more && !continued && string(line) == "base64" {
+			block = true
+			fmt.Println("粘贴多行 Base64，空行结束本次订阅。")
+			continue
 		}
-		return value
-	}
-	auth, err := url.PathUnescape(u.User.String())
-	if err != nil || !utf8.ValidString(auth) || !utf8.ValidString(u.Fragment) {
-		return nil, invalid
-	}
-	name := strings.Join(strings.Fields(u.Fragment), " ")
-	if name == "" {
-		name = fmt.Sprintf("node-%d", index)
-	}
-	host := strings.ToLower(u.Hostname())
-	sni := take("sni", host)
-	n := object{"tag": name, "server": host, "server_port": port, "tls": object{"enabled": true, "server_name": sni}}
-	switch u.Scheme {
-	case "hy2", "hysteria2":
-		if q.Has("insecure") && q.Get("insecure") == "" {
-			return nil, invalid
+		overflow = overflow || text.Len()+len(line) > maxSubscription
+		if !overflow {
+			text.Write(line)
 		}
-		if v := strings.ToLower(take("insecure", "0")); v != "0" && v != "false" {
-			return nil, invalid
+		if !more && (!block || (!continued && len(line) == 0)) {
+			if overflow {
+				return "", tooLarge
+			}
+			return strings.TrimSpace(text.String()), nil
 		}
-		n["type"], n["password"] = "hysteria2", auth
-		n["domain_resolver"] = object{"server": "domestic", "strategy": "ipv4_only", "timeout": "4s"}
-	case "vless":
-		if take("type", "") != "ws" || take("security", "") != "tls" || (q.Has("encryption") && take("encryption", "") != "none") || take("flow", "") != "" {
-			return nil, invalid
-		}
-		id := strings.ToLower(strings.ReplaceAll(auth, "-", ""))
-		if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
-			return nil, invalid
-		}
-		n["type"] = "vless"
-		n["uuid"] = strings.Join([]string{id[:8], id[8:12], id[12:16], id[16:20], id[20:]}, "-")
-		n["transport"] = object{"type": "ws", "path": take("path", "/"), "headers": object{"Host": take("host", sni)}}
-	default:
-		return nil, invalid
+		continued = more
 	}
-	if len(q) != 0 {
-		return nil, invalid
-	}
-	return n, nil
 }
 
-func readNodes(reserved []string) ([]any, error) {
-	state, err := term.GetState(0)
+func readNodes(stateDB *catalog) ([]object, error) {
+	state, err := unix.IoctlGetTermios(0, unix.TCGETS)
 	if err != nil {
 		return nil, errors.New("请在交互式 SSH 终端运行")
 	}
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(interrupt)
+	restore := func() { unix.IoctlSetTermios(0, unix.TCSETSF, state) }
+	defer restore()
 	go func() {
 		<-interrupt
-		term.Restore(0, state)
+		restore()
 		os.Exit(1)
 	}()
+	// Linux canonical input silently truncates pasted subscriptions at 4095 bytes.
+	mode := *state
+	mode.Lflag &^= unix.ECHO | unix.ICANON
+	mode.Iflag |= unix.ICRNL
+	mode.Cc[unix.VMIN], mode.Cc[unix.VTIME] = 1, 0
+	if unix.IoctlSetTermios(0, unix.TCSETS, &mode) != nil {
+		return nil, errors.New("无法关闭终端回显")
+	}
+	reader := bufio.NewReader(os.Stdin)
 	used := make(map[string]bool)
-	for _, name := range reserved {
+	for _, name := range stateDB.Reserved {
 		used[name] = true
 	}
-	var nodes []any
-	var tags []string
-	preferred := ""
-	fmt.Println("逐行粘贴节点链接（不回显），空行完成。")
+	var nodes []object
+	fmt.Println("HTTPS 默认只导入一次；如需保存地址并每 24 小时更新，请在地址前加 save 和空格。")
+	fmt.Println("逐行输入节点、HTTPS 订阅地址或单行 Base64（不回显）。多行订阅先输入 base64，空行完成。")
 	for {
-		fmt.Printf("节点 %d: ", len(nodes)+1)
-		line, err := term.ReadPassword(0)
+		fmt.Printf("已导入 %d，继续输入：", len(nodes))
+		s, err := readInput(reader)
 		fmt.Println()
-		if err != nil {
-			return nil, errors.New("读取终端失败")
+		if err == tooLarge {
+			fmt.Fprintln(os.Stderr, err)
+			continue
 		}
-		s := strings.TrimSpace(string(line))
+		if err != nil {
+			return nil, err
+		}
 		if s == "" {
 			break
 		}
-		n, err := parseLink(s, len(nodes)+1)
+		s, save := strings.CutPrefix(s, "save ")
+		if save && !strings.HasPrefix(s, "https://") {
+			fmt.Fprintln(os.Stderr, "仅能保存 HTTPS 订阅地址。")
+			continue
+		}
+		batch, skipped, err := parseSource(s, len(nodes), nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err, "，请重新输入。")
 			continue
 		}
-		name := n["tag"].(string)
-		tag := name
-		for i := 2; used[tag]; i++ {
-			tag = fmt.Sprintf("%s (%d)", name, i)
+		var tags []string
+		for _, n := range batch {
+			tags = append(tags, assignTag(n, used))
 		}
-		used[tag] = true
-		n["tag"] = tag
-		tags = append(tags, tag)
-		nodes = append(nodes, n)
-		if preferred == "" && n["type"] == "vless" {
-			preferred = tag
+		nodes = append(nodes, batch...)
+		if save {
+			name := fmt.Sprintf("订阅 %d", len(stateDB.Sources)+1)
+			stateDB.Sources = append(stateDB.Sources, subscription{ID: randomHex(12), Name: name, URL: s, Hours: 24, Tags: tags})
 		}
+		fmt.Printf("本次导入 %d 条，跳过 %d 条。\n", len(batch), skipped)
 	}
-	if len(tags) == 0 {
+	if len(nodes) == 0 {
 		return nil, errors.New("未输入节点")
 	}
-	if preferred == "" {
-		preferred = tags[0]
-	}
-	return append([]any{object{"type": "selector", "tag": "PROXY", "outbounds": tags, "default": preferred}}, nodes...), nil
-}
-
-func randomHex(size int) string {
-	b := make([]byte, size)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	return append([]object{selector(nodes)}, nodes...), nil
 }
 
 func privateLAN(p netip.Prefix) bool {
@@ -180,7 +139,8 @@ func configure(cidr string) error {
 	if err := json.Unmarshal(data, &t); err != nil {
 		return err
 	}
-	out, err := readNodes(t.Reserved)
+	db := catalog{Reserved: t.Reserved, Revision: randomHex(12)}
+	out, err := readNodes(&db)
 	if err != nil {
 		return err
 	}
@@ -195,13 +155,20 @@ func configure(cidr string) error {
 		for _, in := range c["inbounds"].([]any) {
 			in.(object)["listen"] = lan
 		}
-		c["outbounds"] = append(c["outbounds"].([]any), out...)
+		for _, n := range out {
+			c["outbounds"] = append(c["outbounds"].([]any), n)
+		}
 		b, err := json.Marshal(c)
 		if err != nil {
 			return err
 		}
 		files[name] = string(b)
 	}
+	meta, err := json.Marshal(db)
+	if err != nil {
+		return err
+	}
+	files["subscriptions.json"] = string(meta)
 	for name, contents := range files {
 		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
 			return err

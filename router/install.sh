@@ -21,7 +21,7 @@ preflight() {
     [ "$(id -u)" = 0 ] && [ -t 0 ] && [ -t 1 ] || die '请在 root SSH 交互终端运行。'
     unused
     [ "$(uname -m)" = armv7l ] || die '仅支持 ARMv7。'
-    for cmd in awk grep tr openssl tar gzip ip iptables iptables-save netstat df readlink usleep cut rmdir; do
+    for cmd in awk grep tr openssl tar gzip ip iptables iptables-save netstat df readlink usleep cut rmdir sync; do
         command -v "$cmd" >/dev/null || die "缺少 $cmd"
     done
     model=$(cat /tmp/sysinfo/model /proc/xiaoqiang/model /proc/device-tree/model /etc/xiaoqiang_version 2>/dev/null | tr '\000' '\n' | grep -Ei '(^|[^[:alnum:]])CR880[0-9]([^[:alnum:]]|$)' || :)
@@ -82,8 +82,12 @@ rm -f configure templates.json
 printf '%s\n' "$rules" > rules.v4
 unset rules
 (cd / && tar -czf "$stage/factory.tar.gz" "${work#/}/rules.v4" etc/config/firewall etc/config/dhcp etc/config/network etc/firewall.user etc/rc.local)
-cp lan owner panel.json trial.json "$stage/"
+cp lan owner "$stage/"
+printf 'a\n' > "$stage/current"
 chmod 600 "$stage"/*
+mkdir "$stage/a"
+cp panel.json trial.json subscriptions.json "$stage/a/"
+chmod 600 "$stage/a/"*
 unused
 owner=$(cat owner)
 mv "$stage" "$home"
@@ -101,6 +105,7 @@ done
 [ "$(status_code "$url/proxies")" = 401 ] || die '匿名鉴权未通过。'
 printf 'Authorization: Bearer %s\n' "$(cat key)" > auth
 [ "$(status_code -H @auth "$url/proxies/PROXY")" = 200 ] || die '节点组鉴权未通过。'
+[ "$(status_code -H @auth "$url/crproxy/subscriptions")" = 200 ] || die '订阅接口未就绪。'
 [ "$(status_code "$url/ui/")" = 200 ] || die '面板未就绪。'
 status=$("$init" status)
 [ "${status%%[[:space:]]*}" = panel ] || die '面板进程未保持运行。'

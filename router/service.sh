@@ -122,13 +122,42 @@ ready() {
 }
 
 launch() {
-    "$run/core" -c "$home/$1.json" >/dev/null 2>&1 &
+    slot=${2:-$(cat "$home/current")}
+    case "$slot" in a|b) ;; *) return 1 ;; esac
+    CRPROXY_MODE=$1 CRPROXY_SLOT=$slot "$run/core" -c "$home/$slot/$1.json" >/dev/null 2>&1 &
     echo $! > "$run/pid"
     for delay in 1 2 3 4 5 6 7 8; do
         usleep 250000
         ready && return 0
     done
     return 1
+}
+
+verified() {
+    for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        [ ! -e "$run/stop" ] && alive || return 1
+        if [ -s "$run/verified" ] && [ "$(cat "$run/verified")" = "$(cat "$run/apply")" ]; then
+            ready && check_lan && return 0
+        fi
+        usleep 250000
+    done
+    return 1
+}
+
+apply_update() {
+    candidate=$(cat "$home/next")
+    rm -f "$run/verified"
+    stop_core
+    if launch panel "$candidate" && verified && mv "$home/next" "$home/current"; then
+        sync
+        rm -f "$run/apply"
+    else
+        stop_core
+        mv "$run/apply" "$run/failed"
+        [ ! -e "$run/stop" ] || return 0
+        launch panel
+    fi
+    rmdir "$run/lock"
 }
 
 supervise() {
@@ -138,6 +167,7 @@ supervise() {
     if iptables-save | grep -q CRPROXY; then exit 1; fi
     mkdir "$run"
     trap cleanup EXIT
+    rm -f "$home"/.write-* "$home/a"/.write-* "$home/b"/.write-* "$home/next"
     trap 'exit 0' HUP INT TERM
     gzip -dc "$home/sing-box-panel.gz" > "$run/core"
     chmod 700 "$run/core"
@@ -147,7 +177,9 @@ supervise() {
     launch panel
     while [ ! -e "$run/stop" ]; do
         alive && api_rule -C && check_lan || exit 1
-        if [ -s "$run/request" ]; then
+        if [ -s "$run/apply" ]; then
+            apply_update
+        elif [ -s "$run/request" ]; then
             mv "$run/request" "$run/client"
             client=$(cat "$run/client")
             stop_core
@@ -165,6 +197,7 @@ supervise() {
             [ ! -e "$run/stop" ] || break
             api_rule -C
             launch panel
+            rmdir "$run/lock"
         fi
         sleep 3
     done
@@ -194,7 +227,11 @@ case "$1" in
         valid_client "$2"
         [ ! -e "$run/client" ] && [ ! -e "$run/request" ] || exit 1
         if netstat -ln | grep -Eq ':(1053|12345) '; then exit 1; fi
-        echo "$2" > "$run/request"
+        mkdir "$run/lock" || exit 1
+        if ! { echo "$2" > "$run/request.tmp" && mv "$run/request.tmp" "$run/request"; }; then
+            rmdir "$run/lock"
+            exit 1
+        fi
         for n in 1 2 3 4 5 6 7 8; do
             sleep 1
             client=$2
