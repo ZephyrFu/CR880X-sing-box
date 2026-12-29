@@ -6,6 +6,13 @@ AI = [
     'perplexity.ai', 'grok.com', 'x.ai',
 ]
 
+# https://core.telegram.org/resources/cidr.txt (IPv4)
+TELEGRAM_IPV4 = [
+    '91.105.192.0/23', '91.108.4.0/22', '91.108.8.0/22', '91.108.12.0/22',
+    '91.108.16.0/22', '91.108.20.0/22', '91.108.56.0/22', '149.154.160.0/20',
+    '185.76.151.0/24',
+]
+
 RESERVED = {'PROXY', 'GLOBAL', 'DIRECT', 'direct', 'REJECT', 'dns-in', 'tcp-in', 'test-in',
             '__proto__', 'constructor', 'prototype'}
 
@@ -55,8 +62,10 @@ def router_settings(c, trial, lan='', secret=''):
             {'type': 'direct', 'tag': 'dns-in', 'listen': lan, 'listen_port': 1053},
             {'type': 'redirect', 'tag': 'tcp-in', 'listen': lan, 'listen_port': 12345},
         ]
-        c['route']['rules'].insert(1, {'inbound': 'tcp-in', 'action': 'sniff',
-                                      'sniffer': ['tls', 'http'], 'timeout': '500ms'})
+        c['route']['rules'][1:1] = [
+            {'ip_cidr': TELEGRAM_IPV4, 'action': 'route', 'outbound': 'PROXY'},
+            {'inbound': 'tcp-in', 'action': 'sniff', 'sniffer': ['tls', 'http'], 'timeout': '500ms'},
+        ]
         c['dns']['servers'].append({'type': 'udp', 'tag': 'local-dns', 'server': '127.0.0.1'})
         c['dns']['rules'].insert(0, {'domain_suffix': ['lan', 'local', 'in-addr.arpa', 'ip6.arpa'],
                                     'action': 'route', 'server': 'local-dns'})

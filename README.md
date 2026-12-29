@@ -2,14 +2,14 @@
 
 保留小米原厂 Wi-Fi、DHCP 和管理界面。通过 SSH 安装精简 ARMv7 核心和网页面板，在手机或电脑上输入密码即可管理订阅、切换节点、测试延迟。
 
-**[v0.4.0](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.0)** 在原面板中加入主网代理开关、运行状态和退出登录。默认只启动面板。CR8808 原厂 6.2.220 已实机升级并短测；开关往返和故障回退在隔离环境验证。未在空机上首装，其他机型、长期稳定性和断电恢复尚未验证。先备份配置并确保能通过有线 SSH 恢复。已有设备请看下方升级说明，不要重复安装。
+**[v0.4.1](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.1)** 修复 Telegram 客户端直接连接数据中心 IPv4 地址时误走直连的问题。默认只启动面板。CR8808 原厂 6.2.220 已实机升级并短测；开关往返和故障回退在隔离环境验证。未在空机上首装，其他机型、长期稳定性和断电恢复尚未验证。先备份配置并确保能通过有线 SSH 恢复。已有设备请看下方升级说明，不要重复安装。
 
 ## 一键安装
 
 使用已开启的 root SSH 登录自己的路由器。确认路由器时间正确，能够通过 HTTPS 访问 GitHub Releases。复制整行到 SSH 终端执行：
 
 ```sh
-(set -eu; umask 077; b=https://github.com/ZephyrFu/CR880X-sing-box/releases/download/v0.4.0; f=$(mktemp /tmp/crboot.XXXXXX); trap 'rm -f "$f"' EXIT; (ulimit -f 10; curl -q -fsSL --proto "=http,https" --connect-timeout 10 --max-time 60 --max-filesize 5111 -o "$f" "$b/install.sh"); h=$(openssl dgst -sha256 "$f"); [ "${h##* }" = 3a78e857fbd7e2b8d618315a89d69fd0ffa97880551ad359f882d7ba86234666 ] || { echo "安装脚本校验失败" >&2; exit 1; }; sh "$f" "$b")
+(set -eu; umask 077; b=https://github.com/ZephyrFu/CR880X-sing-box/releases/download/v0.4.1; f=$(mktemp /tmp/crboot.XXXXXX); trap 'rm -f "$f"' EXIT; (ulimit -f 10; curl -q -fsSL --proto "=http,https" --connect-timeout 10 --max-time 60 --max-filesize 5111 -o "$f" "$b/install.sh"); h=$(openssl dgst -sha256 "$f"); [ "${h##* }" = f3703193680f305174d4f52c14624cb28eb3916bc72fb88cd9cb69d5b26dbea7 ] || { echo "安装脚本校验失败" >&2; exit 1; }; sh "$f" "$b")
 ```
 
 1. 命令检查脚本 SHA-256，安装脚本再逐一校验下载文件。脚本只在设备上处理节点，不需要把 SSH 密码或节点提交到 GitHub。
@@ -24,13 +24,22 @@
 - 「代理已开」表示正常分流；「UDP 回退」表示仅 UDP 暂时直连；「回退直连」表示开关仍开启，但当前健康检查未通过，恢复后会自动重试。此时本应代理的流量也可能直连。「代理已关」才是主动关闭。试跑或更新配置时不能切换。状态未知或切换失败时请核实实际状态，不要反复点击。
 - 电脑点左下角「后端」，手机点「设置 → 后端 → 小米 CR8808」，再点「退出登录」。只清除当前浏览器保存的本路由器登录信息，不改密码、不停止代理、不影响其他设备。
 
-## 从 v0.2.0 或 v0.3.0 升级到 v0.4.0
+## 从 v0.4.0 升级到 v0.4.1
+
+本次只更新分流模板。**不要重装，也不要用模板覆盖现有配置。** 核心、面板、服务脚本和 `gfw.json` 未变。旧安装需更新当前使用的 `trial.json`，该文件同时用于主网和单设备试跑。
+
+1. 从 [v0.4.1 发布页](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.1) 下载 `templates.json`，核实 SHA-256 为 `5fdfe8eebaea5d927d4e34ac2aa56cbdd2398bb9c4dc4845c5c94def366a64b8`。确保能通过有线 SSH 恢复，结束试跑、订阅更新和模式切换。记录原运行状态，执行 `/etc/init.d/crproxy stop` 并确认已停止。
+2. 查看 `/etc/crproxy/current` 中的槽名 `a` 或 `b`，将对应目录下的 `trial.json` 私下备份到可信电脑。无 `current` 的旧安装使用 `/etc/crproxy/trial.json`。不要将配置上传到在线编辑器。
+3. 在备份的副本中，将模板 `trial.route.rules` 中含 `ip_cidr` 的整条规则加入原文件的 `route.rules`，放在 `hijack-dns` 后、`sniff` 前。已有相同规则则跳过。确认仅多出这一条规则，保留原节点、密码及其他设置。通过 SSH 上传至原目录的临时文件，核对摘要并设权限 `0600`，再原子改名为 `trial.json`。
+4. 执行 `/etc/init.d/crproxy start`，核对 `status`、订阅和原选中节点。主网启用后，重新连接 Telegram，检查连接页对应 IP 是否走 `PROXY`。异常时停服，按原权限恢复备份并重新启动。
+
+## 从 v0.2.0 或 v0.3.0 升级到 v0.4.1
 
 **不要重新执行首装命令。** 原版 v0.2.0 / v0.3.0 无需迁移配置，必须配套更新核心、面板和两个脚本。自定义安装先核对差异；早期无槽位安装可使用开关，但不会自动获得订阅管理能力。
 
-1. 从 [v0.4.0 发布页](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.0) 下载 `install.sh`、`sing-box-panel.gz`、`zashboard.tar.gz`、`service.sh`、`crproxy`。用 `openssl dgst -sha256 install.sh` 核对上方命令中的摘要，再按脚本的 `fetch` 行校验其余四个文件。不要执行安装器。
+1. 从 [v0.4.1 发布页](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.1) 下载 `install.sh`、`sing-box-panel.gz`、`zashboard.tar.gz`、`service.sh`、`crproxy`。用 `openssl dgst -sha256 install.sh` 核对上方命令中的摘要，再按脚本的 `fetch` 行校验其余四个文件。不要执行安装器。
 2. 确保有线 SSH 可用，结束试跑和订阅更新，记录当前模式与自启状态。执行 `/etc/init.d/crproxy stop`，确认 `/tmp/crproxy`、项目规则、ipset 和策略路由已清理。私下备份整个 `/etc/crproxy/` 和 `/etc/init.d/crproxy` 到可信电脑，保留权限并核实可恢复。
-3. 用 SSH 分步替换 `/etc/crproxy/` 内上述四个文件，权限 `0600`，另将同一 `crproxy` 更新到 `/etc/init.d/crproxy`，权限 `0700`。每次只暂存一个文件，核对摘要后再原子改名，保留至少 1 MiB 闪存余量。空间不足或校验失败立即停止。不要改动配置、订阅、密钥、选择数据库、`full` 或 `udp`。
+3. 用 SSH 分步替换 `/etc/crproxy/` 内上述四个文件，权限 `0600`，另将同一 `crproxy` 更新到 `/etc/init.d/crproxy`，权限 `0700`。每次只暂存一个文件，核对摘要后再原子改名，保留至少 1 MiB 闪存余量。空间不足或校验失败立即停止。再按上节第 1–3 步核对模板并补充活动槽的 `trial.json` 规则。不要改动订阅、密钥、选择数据库、`full` 或 `udp`。
 4. 复核摘要后执行 `/etc/init.d/crproxy start`，检查 `/etc/init.d/crproxy status`、原密码、选中节点、订阅与分流状态。浏览器若仍显示旧面板，请强制刷新。回退时先用新版脚本停止服务并确认规则清理，再按原权限恢复整套备份和原模式标记并启动。
 
 ## 网页订阅管理与定时更新
@@ -60,7 +69,7 @@
 ### 旧版迁移（不是覆盖安装）
 
 1. v0.1.0、早期 Windows 部署及一次性导入版没有来源记录，无法反推订阅地址。先检查非试跑状态，停服务，核对进程、临时目录和项目防火墙规则已清理。通过 SSH 将整个 `/etc/crproxy` 和 `/etc/init.d/crproxy` 连同权限、选择数据库、备份、管理密码私下备份到可信电脑并校验；无法确认恢复路径时不要升级。
-2. 在电脑上的备份副本准备新布局，保留旧 `selection.db`、`owner`、备份和 `lan`（缺失时须与 `br-lan` 唯一私网 IPv4/CIDR 及配置监听地址核对）。确认两份配置的 outbounds 相同且依次为 direct、PROXY selector 和 1–128 个受支持节点。保持原密码、节点和规则不变，把 `panel.json`、`trial.json` 移到新建 `a/`。根目录 `current` 写入 `a` 加换行。以新版 `templates.json` 所在目录为工作目录，运行 `python3 -c 'import json,secrets; print(json.dumps(dict(Revision=secrets.token_hex(12),Reserved=json.load(open("templates.json"))["reserved"],Sources=[])))' > a/subscriptions.json`。旧节点均视作手工节点。
+2. 在电脑上的备份副本准备新布局，保留旧 `selection.db`、`owner`、备份和 `lan`（缺失时须与 `br-lan` 唯一私网 IPv4/CIDR 及配置监听地址核对）。确认两份配置的 outbounds 相同且依次为 direct、PROXY selector 和 1–128 个受支持节点。保持原密码、节点和原有规则不变，把 `panel.json`、`trial.json` 移到新建 `a/`，再按 v0.4.1 升级说明补充 Telegram IPv4 规则。根目录 `current` 写入 `a` 加换行。以新版 `templates.json` 所在目录为工作目录，运行 `python3 -c 'import json,secrets; print(json.dumps(dict(Revision=secrets.token_hex(12),Reserved=json.load(open("templates.json"))["reserved"],Sources=[])))' > a/subscriptions.json`。旧节点均视作手工节点。
 3. 核实新版本 `command.txt` 固定的安装脚本摘要，再按脚本 `fetch` 行验证每个附件 SHA-256。将准备好的 `current`、`a/` 和核实过的 `lan` 放到 `/etc/crproxy/`，同时替换项目核心压缩包、面板压缩包、`service.sh`、`crproxy` 及对应 init 脚本。通过 SSH 分步传输并复核摘要，目录及 init 脚本 0700、私有文件 0600，保留至少一代配置和 1 MiB 闪存余量。设备空间不足以安全替换时停止，不要盲删旧文件。不要将备份放在 HTTP 服务目录。
 4. 启动并验证旧密码、节点选择、订阅页面和试跑。若失败，停服务并按原权限恢复完整旧备份再启动。新版本只读取 `current` 指定的 `a/` 或 `b/`，不要用旧部署脚本写根目录配置。需自动更新的来源在网页重新添加，旧静态节点不会自动去重或删除。
 
@@ -88,7 +97,7 @@
 
 **开机自启可选，默认关闭。** `enable` 和 `disable` 只改变下次开机行为，不会立即启动或停止服务。开启后按持久模式启动，默认只启动面板，不恢复单设备试跑。`enabled` 只检查自启设置，实际运行状态以 `status` 为准。
 
-试跑只针对指定主 LAN 设备的 IPv4 TCP 和普通 TCP/UDP DNS，约 180 秒后尝试恢复面板模式。内网 TCP 排除；匹配 AI 和 GFW 域名的流量共用 PROXY，其余直连。普通 UDP、QUIC、IPv6、DoH/DoT 不保证覆盖。确认客户端以此路由器为网关。试跑结束核对 `status` 返回 `panel`，检查 `CRPROXY_NAT`、`CRPROXY_IN` 规则已消失。长期稳定性、多人并发、断电恢复尚未验证。
+试跑只针对指定主 LAN 设备的 IPv4 TCP 和普通 TCP/UDP DNS，约 180 秒后尝试恢复面板模式。内网 TCP 排除；匹配 Telegram IPv4 网段或 AI/GFW 域名的流量共用 PROXY，其余直连。普通 UDP、QUIC、IPv6、DoH/DoT 不保证覆盖。确认客户端以此路由器为网关。试跑结束核对 `status` 返回 `panel`，检查 `CRPROXY_NAT`、`CRPROXY_IN` 规则已消失。长期稳定性、多人并发、断电恢复尚未验证。
 
 **卸载**：先通过可信 SSH 通道另存 `/etc/crproxy/factory.tar.gz`（部分原厂配置备份）及需要的私有配置。先执行 `/etc/init.d/crproxy disable` 清除自启链接，再执行 `/etc/init.d/crproxy stop`，确认 `/tmp/crproxy`、IPv4/IPv6 的 `CRPROXY` 规则、相关 ipset 集合和监听均已消失，再删除本项目专属 `/etc/init.d/crproxy` 及 `/etc/crproxy/`。删除会丢失已保存的节点、密钥及本机备份。异常时保留文件排查，不清空原厂防火墙。
 
@@ -105,7 +114,7 @@
 | 检查实际状态 | `/etc/init.d/crproxy status` |
 | 恢复仅面板 | `rm -f /etc/crproxy/full && /etc/init.d/crproxy restart` |
 
-- `full`：以本机为网关的主 LAN 设备无需手动设代理。公网 IPv4 TCP 按 AI/GFW 规则选择 PROXY，否则直连。保留原厂小米域名例外、内网及路由器管理入口。普通 IPv4 TCP/UDP 53 和主网发给本路由器 `br-lan` 链路本地 IPv6 地址的 TCP/UDP 53 共用 DNS 分流；不修改 DHCP、原厂 DNS 或客户端配置。不接管一般 IPv6 上网流量；QUIC 和其他公网 IPv4 UDP 需另启下方 B2。应用自带加密 DNS 可能绕过分流。
+- `full`：以本机为网关的主 LAN 设备无需手动设代理。公网 IPv4 TCP 按 Telegram 网段和 AI/GFW 域名规则选择 PROXY，否则直连。保留原厂小米域名例外、内网及路由器管理入口。普通 IPv4 TCP/UDP 53 和主网发给本路由器 `br-lan` 链路本地 IPv6 地址的 TCP/UDP 53 共用 DNS 分流；不修改 DHCP、原厂 DNS 或客户端配置。不接管一般 IPv6 上网流量；QUIC 和其他公网 IPv4 UDP 需另启下方 B2。应用自带加密 DNS 可能绕过分流。
 - `bypass`：暂不接管新连接，**包括原应代理的请求也可能直连**。运行中检测内存、DNS（`www.baidu.com`）和当前节点 HTTPS（`www.gstatic.com/generate_204`），失败暂停续租并清空租约，恢复后重试。守护进程意外中断后，内核租约最长约 30 秒过期；已建立连接或已缓存解析可能需重连或等待过期。`stopped` 则先排查启动依赖、端口、内存、LAN 地址和规则，再启动服务。
 - 验收时从主网客户端分别访问规则命中站和直连站，检查面板连接出站、`iptables -t nat -nvL CRPROXY_NAT` 及有 IPv6 时的 `ip6tables -t nat -nvL PREROUTING` 计数。仅面板可用或节点测延迟成功不能证明设备已分流。单设备试跑需先切回仅面板。
 
@@ -120,7 +129,7 @@ v0.3.0 已包含 B2，只有在 `full` 模式下才会生效。切回面板不�
 | 只撤回 B2，保留 TCP 和 DNS | `rm -f /etc/crproxy/udp && /etc/init.d/crproxy restart` |
 
 - `full` 且 `udp=tun` 表示 UDP 租约生效。`udp=bypass` 表示 UDP 暂不接管，TCP/DNS 看首行状态。故障时流量可能直连。检查 `ip -s link show crudp0` 和 `iptables -t mangle -nvL CRPROXY_UDP`，并在面板核对 `tun/udp-in` 的实际出站。CR8808 实机短测中，NTP 走 direct，Google 和 Cloudflare 强制 HTTP/3 走 PROXY；尚未验证长期稳定性。
-- 仅将来自 `br-lan` 的符合条件的公网 IPv4 UDP 送入同一核心。排除 DNS、DHCP、内网和已有 NAT 映射。UDP 443 尝试识别 QUIC 域名，结合 DNS 反查复用 AI/GFW 规则，未识别或未命中时直连。若访问超时，先对比客户端默认解析与路由器解析结果。
+- 仅将来自 `br-lan` 的符合条件的公网 IPv4 UDP 送入同一核心。排除 DNS、DHCP、内网和已有 NAT 映射。Telegram IPv4 网段无需识别域名即可走 PROXY。UDP 443 尝试识别 QUIC 域名，结合 DNS 反查复用 AI/GFW 规则，未命中时直连。若访问超时，先对比客户端默认解析与路由器解析结果。
 - 使用 `crudp0`（`198.18.254.1/30`）、标记位 `0x40000000`、路由表和优先级 `10214`，不替换系统默认路由。启动冲突时跳过 B2。UDP 会话上限 128，空闲超时 30 秒；分片、游戏和语音通话可能受影响。
 - B2 的 Go 软目标为 14 MiB，不是进程内存上限。UDP 独立租约为 20 秒，可用内存低于 16000 KiB 时暂停，恢复至 18000 KiB 且路径检查通过再续租。`udp_low_KiB` 和 `udp_suspensions` 分别记录续租时的最低可用内存和 UDP 独立暂停次数，重启服务后清零。
 
@@ -135,12 +144,14 @@ python3 -B build.py --release release
 
 第二条命令要求目标目录不存在，默认生成适用于本地文件服务的命令：只在受信任的主 LAN 通过 SSH 客户端所在电脑的 8000 端口提供 `release/`，运行本地生成的 `command.txt`。发布其他版本时，用 `--base-url` 指定固定 HTTPS 下载目录，以本次生成的新摘要和命令为准。
 
-[本版本发布附件](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.0) 的 `upstream-sources.tar.gz` 包含 Go 模块原始源码归档、Zashboard 源码及规则原文。仓库包含修改与构建脚本：自定义 sing-box 注册入口、Clash API 认证组订阅和主网控制接口、面板登录与退出、订阅管理页和启动校验、路由器安装、分流及服务脚本。
+[本版本发布附件](https://github.com/ZephyrFu/CR880X-sing-box/releases/tag/v0.4.1) 的 `upstream-sources.tar.gz` 包含 Go 模块原始源码归档、Zashboard 源码及规则原文。仓库包含修改与构建脚本：自定义 sing-box 注册入口、Clash API 认证组订阅和主网控制接口、面板登录与退出、订阅管理页和启动校验、路由器安装、分流及服务脚本。
 
 ## 上游与许可
 
 - [sing-box 1.14.11](https://github.com/SagerNet/sing-box) © 2022 nekohasekai，定制核心按 GPL-3.0-or-later 分发，见 [上游声明](LICENSE.sing-box) 与 [GPLv3](LICENSE)。
 - [Zashboard v3.30.0](https://github.com/Zephyruso/zashboard) © 2024 Zephyruso，MIT，见 [LICENSE.zashboard](LICENSE.zashboard)。本项目替换登录页面和启动入口，注入订阅管理路由、导航和页面，并在原工具栏和后端菜单加入主网控制与退出登录。
 - [Loyalsoldier/v2ray-rules-dat 202612272203](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612272203) 的 `gfw.txt` 转为本地 JSON 域名后缀快照，见 [LICENSE.rules](LICENSE.rules)。不自动更新。
+
+- [Telegram 官方网段](https://core.telegram.org/resources/cidr.txt)：2026-12-29 核对的 9 个 IPv4 前缀，独立于 DNS 域名规则，不自动更新。不接管一般 IPv6 流量，也不保证覆盖第三方代理或通话对端。
 
 本项目为非官方适配，修改版日期 2026-12-29。其他第三方组件保留各自的许可及版权声明。
