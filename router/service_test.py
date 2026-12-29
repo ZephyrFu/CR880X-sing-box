@@ -80,6 +80,89 @@ done
 grep -q 'ipset destroy CRPROXY_DNS6' calls
 ''')
 
+    def test_udp_scope_and_cleanup(self):
+        self.run_shell('''
+udp_preflight() { return 0; }
+ip() { echo "ip $*" >> calls; }
+udp_setup
+test "$udp" = 1
+grep -qF -- '-i br-lan -s 192.168.10.1/24 -p udp -m set --match-set CRPROXY_OK src -m set --match-set CRPROXY_UDP_OK src' calls
+grep -qF -- '--dports 53,67,68 -j RETURN' calls
+grep -qF -- '-d 192.168.0.0/16 -j RETURN' calls
+grep -qF -- '--ctdir ORIGINAL' calls
+grep -qF -- '-o crudp0 -p udp -m mark' calls
+grep -qF -- 'INPUT ! -i lo -d 198.18.254.1 -j DROP' calls
+for op in add del; do
+    if [ "$op" = del ]; then udp_cleanup; udp_cleanup; fi
+    test "$(grep -cF "rule $op pref 10214 iif br-lan fwmark $udp_mark lookup 10214" calls)" = 1
+done
+test "$udp" = 0
+test ! -e "$run/udp"
+test "$(grep -c 'ipset destroy CRPROXY_UDP_OK' calls)" = 1
+''')
+
+    def test_udp_failure_and_recovery(self):
+        self.run_shell('''
+udp=1
+touch "$run/udp"
+udp_ready() { test "$valid" = 1; }
+valid=1 available=15999
+udp_renew
+test "$(tail -1 calls)" = 'ipset flush CRPROXY_UDP_OK'
+available=17000
+udp_renew
+test "$(tail -1 calls)" = 'ipset flush CRPROXY_UDP_OK'
+available=18000
+udp_renew
+test "$(tail -1 calls)" = 'ipset -exist add CRPROXY_UDP_OK 192.168.10.1/24 timeout 20'
+valid=0
+udp_renew
+test "$(tail -1 calls)" = 'ipset flush CRPROXY_UDP_OK'
+grep -q 'udp_low_KiB=15999 udp_suspensions=2' "$run/udp.stats"
+! grep -q 'flush CRPROXY_OK' calls
+bypass
+test "$(tail -1 calls)" = 'ipset flush CRPROXY_OK'
+''')
+
+    def test_udp_partial_setup_and_fallback(self):
+        self.run_shell('''
+udp_preflight() { return 1; }
+udp_setup || udp_cleanup
+test ! -f calls
+ip() { echo "ip $*" >> calls; return 1; }
+udp_preflight() { return 0; }
+udp_setup || udp_cleanup
+test ! -e "$run/udp"
+grep -q 'ipset destroy CRPROXY_UDP_OK' calls
+udp=1
+launch_core() { echo "launch $udp $*" >> calls; }
+stop_core() { echo stop >> calls; }
+launch full b
+grep -q 'launch 1 full b' calls
+test "$(tail -1 calls)" = 'launch 0 full b'
+''')
+
+    def test_udp_slot_update(self):
+        self.run_shell('''
+mode=full udp=1
+touch "$run/udp" "$run/apply"
+mkdir "$run/lock"
+echo a > "$home/current"
+echo b > "$home/next"
+stop_core() { echo stop >> calls; }
+launch_core() { echo "start $1 ${2:-$(cat "$home/current")}" >> calls; }
+ip() { echo "ip $*" >> calls; }
+udp_ready() { return 0; }
+verified() { return 1; }
+apply_update
+test "$(head -1 calls)" = 'ipset flush CRPROXY_UDP_OK'
+test "$(cat "$home/current")" = a
+grep -q 'start full b' calls
+grep -q 'start full a' calls
+test "$(grep -c 'route add default dev crudp0 table 10214' calls)" = 2
+! grep -q 'ipset -exist add' calls
+''')
+
     def test_layouts(self):
         self.run_shell('''
 ready() { return 0; }

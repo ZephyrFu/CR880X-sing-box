@@ -90,9 +90,24 @@
 | 检查实际状态 | `/etc/init.d/crproxy status` |
 | 恢复仅面板 | `rm -f /etc/crproxy/full && /etc/init.d/crproxy restart` |
 
-- `full`：以本机为网关的主 LAN 设备无需手动设代理。公网 IPv4 TCP 按 AI/GFW 规则选择 PROXY，否则直连。保留原厂小米域名例外、内网及路由器管理入口。普通 IPv4 TCP/UDP 53 和主网发给本路由器 `br-lan` 链路本地 IPv6 地址的 TCP/UDP 53 共用 DNS 分流；不修改 DHCP、原厂 DNS 或客户端配置。不转发一般 IPv6 上网流量、QUIC 和其他 UDP，应用自带加密 DNS 可能绕过分流。
+- `full`：以本机为网关的主 LAN 设备无需手动设代理。公网 IPv4 TCP 按 AI/GFW 规则选择 PROXY，否则直连。保留原厂小米域名例外、内网及路由器管理入口。普通 IPv4 TCP/UDP 53 和主网发给本路由器 `br-lan` 链路本地 IPv6 地址的 TCP/UDP 53 共用 DNS 分流；不修改 DHCP、原厂 DNS 或客户端配置。不接管一般 IPv6 上网流量；QUIC 和其他公网 IPv4 UDP 需另启下方 B2。应用自带加密 DNS 可能绕过分流。
 - `bypass`：暂不接管新连接，**包括原应代理的请求也可能直连**。运行中检测内存、DNS（`www.baidu.com`）和当前节点 HTTPS（`www.gstatic.com/generate_204`），失败暂停续租并清空租约，恢复后重试。守护进程意外中断后，内核租约最长约 30 秒过期；已建立连接或已缓存解析可能需重连或等待过期。`stopped` 则先排查启动依赖、端口、内存、LAN 地址和规则，再启动服务。
 - 验收时从主网客户端分别访问规则命中站和直连站，检查面板连接出站、`iptables -t nat -nvL CRPROXY_NAT` 及有 IPv6 时的 `ip6tables -t nat -nvL PREROUTING` 计数。仅面板可用或节点测延迟成功不能证明设备已分流。单设备试跑需先切回仅面板。
+
+### B2：主网 IPv4 UDP 分流（可选）
+
+仅适用于已启用 `full` 的新版源码，**v0.2.0 发布附件不含 B2**。需要支持 system TUN 的核心、`/dev/net/tun`、Lua CJSON、策略路由和 iptables mangle/MARK。默认安装及单设备试跑不启用。在路由器 SSH 中按需执行，重启服务后已有连接可能需要重连。
+
+| 操作 | 命令 |
+| --- | --- |
+| 启用 B2 | `touch /etc/crproxy/udp && /etc/init.d/crproxy restart` |
+| 查看状态 | `/etc/init.d/crproxy status` |
+| 只撤回 B2，保留 TCP 和 DNS | `rm -f /etc/crproxy/udp && /etc/init.d/crproxy restart` |
+
+- `full` 且 `udp=tun` 表示 UDP 租约生效。`udp=bypass` 表示 UDP 暂不接管，TCP/DNS 看首行状态。故障时流量可能直连。检查 `ip -s link show crudp0` 和 `iptables -t mangle -nvL CRPROXY_UDP`，并在面板核对 `tun/udp-in` 的实际出站。CR8808 实机短测中，NTP 走 direct，Google 和 Cloudflare 强制 HTTP/3 走 PROXY；尚未验证长期稳定性。
+- 仅将来自 `br-lan` 的符合条件的公网 IPv4 UDP 送入同一核心。排除 DNS、DHCP、内网和已有 NAT 映射。UDP 443 尝试识别 QUIC 域名，结合 DNS 反查复用 AI/GFW 规则，未识别或未命中时直连。若访问超时，先对比客户端默认解析与路由器解析结果。
+- 使用 `crudp0`（`198.18.254.1/30`）、标记位 `0x40000000`、路由表和优先级 `10214`，不替换系统默认路由。启动冲突时跳过 B2。UDP 会话上限 128，空闲超时 30 秒；分片、游戏和语音通话可能受影响。
+- B2 的 Go 软目标为 14 MiB，不是进程内存上限。UDP 独立租约为 20 秒，可用内存低于 16000 KiB 时暂停，恢复至 18000 KiB 且路径检查通过再续租。`udp_low_KiB` 和 `udp_suspensions` 分别记录续租时的最低可用内存和 UDP 独立暂停次数，重启服务后清零。
 
 ## 构建与源码
 

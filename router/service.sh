@@ -33,6 +33,10 @@ valid_client() {
         }'
 }
 export GOMEMLIMIT=12MiB GOMAXPROCS=2 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+private_nets='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3'
+udp_mark=0x40000000/0x40000000
+udp_table=10214
+udp=0
 
 api_rule() {
     iptables "$1" INPUT -d "$lan" -p tcp --dport 19090 -j CRPROXY_API
@@ -76,7 +80,7 @@ redirect_client() {
         iptables -t nat -A CRPROXY_NAT -p "$proto" --dport 53 -j REDIRECT --to-ports 1053
     done
     iptables -t nat -A CRPROXY_NAT -m addrtype --dst-type LOCAL -j RETURN
-    for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3; do
+    for net in $private_nets; do
         iptables -t nat -A CRPROXY_NAT -d "$net" -j RETURN
     done
     iptables -t nat -A CRPROXY_NAT -p tcp -j REDIRECT --to-ports 12345
@@ -111,7 +115,98 @@ setup_dns6() {
     dns6_rules -I
 }
 
+udp_policy() {
+    ip -4 rule "$1" pref "$udp_table" iif br-lan fwmark "$udp_mark" lookup "$udp_table"
+}
+
+udp_hook() {
+    iptables -t mangle "$1" PREROUTING -i br-lan -s "$cidr" -p udp \
+        -m set --match-set CRPROXY_OK src -m set --match-set CRPROXY_UDP_OK src -j CRPROXY_UDP
+}
+
+udp_forward() {
+    iptables "$1" forwarding_lan_rule -i br-lan -s "$cidr" -o crudp0 -p udp -m mark --mark "$udp_mark" -j ACCEPT
+}
+
+udp_guard() {
+    iptables "$1" INPUT ! -i lo -d 198.18.254.1 -j DROP
+}
+
+udp_preflight() {
+    [ -c /dev/net/tun ] && [ ! -e /sys/class/net/crudp0 ] &&
+        [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] &&
+        [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter)" = 0 ] &&
+        [ "$(cat /proc/sys/net/ipv4/conf/default/rp_filter)" = 0 ] || return 1
+    rules=$(ip -4 rule show) || return 1
+    routes=$(ip -4 route show table all) || return 1
+    marks=$(iptables -t mangle -S) || return 1
+    if echo "$rules" | grep -Eq "^$udp_table:|lookup $udp_table($| )|fwmark" ||
+        echo "$routes" | grep -Eq "table $udp_table($| )|198[.]18[.]254[.]" ||
+        echo "$marks" | grep -Eq 'CRPROXY_UDP|MARK|--mark' ||
+        ipset list CRPROXY_UDP_OK >/dev/null 2>&1; then return 1; fi
+    iptables -S forwarding_lan_rule >/dev/null &&
+        ip -4 route get 198.18.254.1 | grep -q ' via '
+}
+
+udp_setup() {
+    udp_preflight || return 1
+    ipset create CRPROXY_UDP_OK hash:net family inet hashsize 64 maxelem 1 timeout 20 || return 1
+    touch "$run/udp" || return 1
+    udp_guard -I && udp_forward -A && iptables -t mangle -N CRPROXY_UDP || return 1
+    iptables -t mangle -A CRPROXY_UDP -p udp -m multiport --dports 53,67,68 -j RETURN || return 1
+    iptables -t mangle -A CRPROXY_UDP -m addrtype ! --dst-type UNICAST -j RETURN || return 1
+    ip -4 route show table main > "$run/main.before" || return 1
+    for net in $private_nets 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 198.51.100.0/24 203.0.113.0/24 \
+        $(awk '$1 ~ /^[0-9]/ { print $1 }' "$run/main.before"); do
+        iptables -t mangle -A CRPROXY_UDP -d "$net" -j RETURN || return 1
+    done
+    iptables -t mangle -A CRPROXY_UDP -m conntrack --ctdir ORIGINAL ! --ctstate SNAT,DNAT,INVALID,UNTRACKED \
+        -j MARK --set-xmark "$udp_mark" || return 1
+    udp_policy add && udp_hook -A && ip -4 rule show > "$run/udp.rules" || return 1
+    udp=1
+}
+
+udp_cleanup() {
+    udp=0
+    [ -e "$run/udp" ] || return 0
+    ipset flush CRPROXY_UDP_OK 2>/dev/null || :
+    udp_hook -D 2>/dev/null || :
+    udp_policy del 2>/dev/null || :
+    ip -4 route del default dev crudp0 table "$udp_table" 2>/dev/null || :
+    udp_forward -D 2>/dev/null || :
+    remove_chain mangle CRPROXY_UDP || :
+    ipset destroy CRPROXY_UDP_OK 2>/dev/null || :
+    udp_guard -D 2>/dev/null || :
+    rm -f "$run/udp"
+}
+
+udp_ready() {
+    [ -e /sys/class/net/crudp0 ] &&
+        ip -4 route show table "$udp_table" | grep -q '^default dev crudp0' &&
+        [ "$(ip -4 rule show)" = "$(cat "$run/udp.rules")" ] &&
+        [ "$(ip -4 route show table main | grep -v ' dev crudp0 ')" = "$(cat "$run/main.before")" ] &&
+        udp_hook -C && udp_forward -C && udp_guard -C
+}
+
+udp_renew() {
+    [ "$udp" = 1 ] || return 0
+    if [ "$available" -lt "${udp_floor:-16000}" ] || ! udp_ready ||
+        ! ipset -exist add CRPROXY_UDP_OK "$cidr" timeout 20; then
+        ipset flush CRPROXY_UDP_OK 2>/dev/null || :
+        if [ "${udp_floor:-16000}" = 16000 ]; then udp_failures=$(( ${udp_failures:-0} + 1 )); fi
+        udp_floor=18000
+    else
+        udp_floor=16000
+    fi
+    if [ "$available" -lt "${udp_low:-999999}" ] || [ "${udp_last:-0}" != "$udp_floor" ]; then
+        if [ "$available" -lt "${udp_low:-999999}" ]; then udp_low=$available; fi
+        udp_last=$udp_floor
+        echo "udp_low_KiB=$udp_low udp_suspensions=${udp_failures:-0}" > "$run/udp.stats"
+    fi
+}
+
 bypass() {
+    if [ -e "$run/udp" ]; then ipset flush CRPROXY_UDP_OK 2>/dev/null || :; fi
     ipset flush CRPROXY_OK
     if [ -s "$run/lan6" ]; then ipset flush CRPROXY_DNS6; fi
 }
@@ -154,8 +249,13 @@ stop_core() {
 }
 
 cleanup() {
+    if [ -e "$run/udp" ]; then
+        bypass || :
+        stop_core
+        udp_cleanup
+    fi
     unroute
-    stop_core
+    if [ -s "$run/pid" ]; then stop_core; fi
     end_trial
     api_rule -D 2>/dev/null || :
     remove_chain filter CRPROXY_API
@@ -167,6 +267,17 @@ ready() {
 }
 
 launch() {
+    if [ "$1" = full ] && [ "$udp" = 1 ]; then
+        if launch_core "$@" && ip -4 route add default dev crudp0 table "$udp_table" && udp_ready; then
+            return 0
+        fi
+        stop_core
+        udp_cleanup
+    fi
+    launch_core "$@"
+}
+
+launch_core() {
     slot=
     if [ -f "$home/current" ]; then
         slot=${2:-$(cat "$home/current")}
@@ -175,14 +286,24 @@ launch() {
     config=$1
     if [ "$config" = full ]; then config=trial; fi
     config="$home/${slot:+$slot/}$config.json"
-    if [ "$1" = full ] && [ -s "$run/lan6" ]; then
-        lua - "$config" "$lan6" > "$run/full.json" <<'LUA' || return 1
+    if [ "$1" = full ] && { [ -s "$run/lan6" ] || [ "$udp" = 1 ]; }; then
+        lua - "$config" "${lan6:-}" "$udp" > "$run/full.json" <<'LUA' || return 1
 local json = require('cjson')
 local cfg = json.decode(assert(io.open(arg[1])):read('*a'))
 local dns = cfg.route.rules[1]
 assert(dns.action == 'hijack-dns' and dns.inbound == 'dns-in')
-dns.inbound = {'dns-in', 'dns6-in'}
-table.insert(cfg.inbounds, {type='direct', tag='dns6-in', listen=arg[2]..'%br-lan', listen_port=1053})
+if arg[2] ~= '' then
+    dns.inbound = {'dns-in', 'dns6-in'}
+    table.insert(cfg.inbounds, {type='direct', tag='dns6-in', listen=arg[2]..'%br-lan', listen_port=1053})
+end
+if arg[3] == '1' then
+    table.insert(cfg.inbounds, {type='tun', tag='udp-in', interface_name='crudp0', address={'198.18.254.1/30'},
+        mtu=1500, stack='system', auto_route=false, auto_redirect=false, dns_mode='disabled',
+        udp_mapping='address_and_port_dependent', udp_filtering='address_and_port_dependent',
+        udp_nat_max=128, udp_timeout='30s'})
+    table.insert(cfg.route.rules, 2, {inbound='udp-in', network='udp', port=443, action='sniff',
+        sniffer={'quic'}, timeout='300ms'})
+end
 io.write(json.encode(cfg))
 LUA
         config="$run/full.json"
@@ -245,7 +366,8 @@ leased() {
 renew() {
     redirect_ready || return 1
     now=$(cut -d. -f1 /proc/uptime)
-    if [ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -lt 12000 ] ||
+    available=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+    if [ "$available" -lt 12000 ] ||
         { [ "$now" -ge "${next_dns:-0}" ] && ! dns_ready; } ||
         { [ "$now" -ge "$next_probe" ] && ! proxy_ready; }; then
         next_probe=0
@@ -258,6 +380,7 @@ renew() {
     # A dead or hung supervisor cannot leave new connections redirected indefinitely.
     if [ -s "$run/lan6" ]; then ipset -exist add CRPROXY_DNS6 "$lan6" timeout 30; fi
     ipset -exist add CRPROXY_OK "$cidr" timeout 30
+    udp_renew
 }
 
 apply_update() {
@@ -307,6 +430,10 @@ supervise() {
         redirect_guard
         redirect_client
         setup_dns6
+        if [ -f "$home/udp" ]; then
+            export GOMEMLIMIT=14MiB
+            udp_setup || udp_cleanup
+        fi
         next_probe=0
     fi
     launch "$mode"
@@ -358,6 +485,14 @@ case "$1" in
         if [ -f "$run/full" ]; then
             client=$cidr
             if leased; then echo full; else echo bypass; fi
+            if [ -f "$home/udp" ]; then
+                if [ -f "$run/udp" ] && udp_ready && ipset test CRPROXY_UDP_OK "$lan" >/dev/null 2>&1; then
+                    echo udp=tun
+                else
+                    echo udp=bypass
+                fi
+                if [ -s "$run/udp.stats" ]; then cat "$run/udp.stats"; fi
+            fi
         elif [ -f "$run/client" ]; then
             echo "trial $(cat "$run/client")"
         else
