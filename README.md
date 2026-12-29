@@ -71,11 +71,28 @@
 
 **重启后打不开面板？** 先确认设备接入主 LAN，路由器 LAN 地址和网段与安装时一致。查 `status`，若为 `stopped`，执行 `start`，稍后确认状态为 `panel`，无需重装。
 
-**开机自启可选，默认关闭。** `enable` 和 `disable` 只改变下次开机行为，不会立即启动或停止服务。开启后只启动面板，不恢复单设备试跑。`enabled` 只检查自启设置，实际运行状态以 `status` 为准。
+**开机自启可选，默认关闭。** `enable` 和 `disable` 只改变下次开机行为，不会立即启动或停止服务。开启后按持久模式启动，默认只启动面板，不恢复单设备试跑。`enabled` 只检查自启设置，实际运行状态以 `status` 为准。
 
 试跑只针对指定主 LAN 设备的 IPv4 TCP 和普通 TCP/UDP DNS，约 180 秒后尝试恢复面板模式。内网 TCP 排除；匹配 AI 和 GFW 域名的流量共用 PROXY，其余直连。普通 UDP、QUIC、IPv6、DoH/DoT 不保证覆盖。确认客户端以此路由器为网关。试跑结束核对 `status` 返回 `panel`，检查 `CRPROXY_NAT`、`CRPROXY_IN` 规则已消失。长期稳定性、多人并发、断电恢复尚未验证。
 
-**卸载**：先通过可信 SSH 通道另存 `/etc/crproxy/factory.tar.gz`（部分原厂配置备份）及需要的私有配置。先执行 `/etc/init.d/crproxy disable` 清除自启链接，再执行 `/etc/init.d/crproxy stop`，确认 `/tmp/crproxy`、`iptables-save` 中的 `CRPROXY` 规则和相关监听均已消失，再删除本项目专属 `/etc/init.d/crproxy` 及 `/etc/crproxy/`。删除会丢失已保存的节点、密钥及本机备份。异常时保留文件排查，不清空原厂防火墙。
+**卸载**：先通过可信 SSH 通道另存 `/etc/crproxy/factory.tar.gz`（部分原厂配置备份）及需要的私有配置。先执行 `/etc/init.d/crproxy disable` 清除自启链接，再执行 `/etc/init.d/crproxy stop`，确认 `/tmp/crproxy`、IPv4/IPv6 的 `CRPROXY` 规则、相关 ipset 集合和监听均已消失，再删除本项目专属 `/etc/init.d/crproxy` 及 `/etc/crproxy/`。删除会丢失已保存的节点、密钥及本机备份。异常时保留文件排查，不清空原厂防火墙。
+
+## 全主网分流（可选，仅新版源码）
+
+**上面的 v0.2.0 发布附件不含该功能。** 从本版源码构建安装后，先确认面板、节点和主 LAN 地址正常。已有设备不要重装：先私下备份，确认 `/etc/crproxy/lan` 与 `br-lan` 的 IPv4/CIDR 一致，并核对 `panel.json`、`trial.json`（根目录或当前槽位）、管理密钥和规则。停服务后更新 `router/service.sh` 到 `/etc/crproxy/service.sh`（0600），`router/crproxy` 到 `/etc/init.d/crproxy`（0700），保留恢复途径。全主网模式另需 LuaSocket、jsonfilter、ipset 超时集合、iptables 的 `set` 和 `-w` 支持；有链路本地 IPv6 地址时还需 Lua CJSON、IPv6 UDP 和 ip6tables NAT。
+
+在路由器 SSH 中按需执行，切换会短暂断开现有代理连接：
+
+| 操作 | 命令 |
+| --- | --- |
+| 开启主网分流 | `touch /etc/crproxy/full && /etc/init.d/crproxy restart` |
+| 需要随开机运行 | `/etc/init.d/crproxy enable` |
+| 检查实际状态 | `/etc/init.d/crproxy status` |
+| 恢复仅面板 | `rm -f /etc/crproxy/full && /etc/init.d/crproxy restart` |
+
+- `full`：以本机为网关的主 LAN 设备无需手动设代理。公网 IPv4 TCP 按 AI/GFW 规则选择 PROXY，否则直连。保留原厂小米域名例外、内网及路由器管理入口。普通 IPv4 TCP/UDP 53 和主网发给本路由器 `br-lan` 链路本地 IPv6 地址的 TCP/UDP 53 共用 DNS 分流；不修改 DHCP、原厂 DNS 或客户端配置。不转发一般 IPv6 上网流量、QUIC 和其他 UDP，应用自带加密 DNS 可能绕过分流。
+- `bypass`：暂不接管新连接，**包括原应代理的请求也可能直连**。运行中检测内存、DNS（`www.baidu.com`）和当前节点 HTTPS（`www.gstatic.com/generate_204`），失败暂停续租并清空租约，恢复后重试。守护进程意外中断后，内核租约最长约 30 秒过期；已建立连接或已缓存解析可能需重连或等待过期。`stopped` 则先排查启动依赖、端口、内存、LAN 地址和规则，再启动服务。
+- 验收时从主网客户端分别访问规则命中站和直连站，检查面板连接出站、`iptables -t nat -nvL CRPROXY_NAT` 及有 IPv6 时的 `ip6tables -t nat -nvL PREROUTING` 计数。仅面板可用或节点测延迟成功不能证明设备已分流。单设备试跑需先切回仅面板。
 
 ## 构建与源码
 
