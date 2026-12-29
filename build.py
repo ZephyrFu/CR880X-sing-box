@@ -76,11 +76,12 @@ def panel_sources(src, work):
     code = code.replace(hook, hook + '''
         manager := RouterHandler(ctx, options)
         r.Handle("/crproxy/subscriptions", manager)
+        r.Handle("/crproxy/rules", manager)
         r.Handle("/crproxy/control", manager)''')
     code += '\nvar RouterHandler func(context.Context, option.ClashAPIOptions) http.Handler\n'
     module = shutil.copytree(src, work / 'sing-box', copy_function=shutil.copyfile)
     (module / server.relative_to(src)).write_text(code)
-    files = [ROOT / 'sing-lite.go', ROOT / 'panel.go', ROOT / 'router/manager.go', *SHARED]
+    files = [ROOT / 'sing-lite.go', ROOT / 'panel.go', ROOT / 'router/manager.go', ROOT / 'router/rules.go', *SHARED]
     return module, [shutil.copyfile(f, work / f.name) for f in files]
 
 

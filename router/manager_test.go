@@ -37,11 +37,15 @@ func fixture(t *testing.T) *manager {
 }
 
 func api(m *manager, c any) *httptest.ResponseRecorder {
+	return managerRequest(m, "/crproxy/subscriptions", c)
+}
+
+func managerRequest(m *manager, path string, c any) *httptest.ResponseRecorder {
 	method := "POST"
 	if c == nil {
 		method = "GET"
 	}
-	req := httptest.NewRequest(method, "http://"+m.host+"/crproxy/subscriptions", bytes.NewReader(encode(c)))
+	req := httptest.NewRequest(method, "http://"+m.host+path, bytes.NewReader(encode(c)))
 	req.Header.Set("Origin", "http://"+m.host)
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()

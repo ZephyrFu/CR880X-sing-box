@@ -242,8 +242,9 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.control(w, r, fail)
 		return
 	}
-	if m.slot == "" {
-		fail(404, "当前安装不支持订阅管理")
+	rules := r.URL.Path == "/crproxy/rules"
+	if m.slot == "" || (!rules && r.URL.Path != "/crproxy/subscriptions") {
+		fail(404, "当前安装不支持此功能")
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -252,25 +253,50 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(500, err.Error())
 			return
 		}
-		items := make([]summary, 0, len(db.Sources))
-		for _, s := range db.Sources {
-			items = append(items, summary{s.ID, s.Name, s.Hours, len(s.Tags), stats[s.ID]})
-		}
 		failed, _ := os.ReadFile(m.run + "/failed")
-		w.Write(encode(object{"items": items, "revision": db.Revision, "failed": strings.TrimSpace(string(failed)), "trial": m.trial, "busy": m.busy()}))
+		state := object{"revision": db.Revision, "failed": strings.TrimSpace(string(failed)), "trial": m.trial, "busy": m.busy()}
+		if rules {
+			state["items"] = append([]customRule{}, db.Rules...)
+		} else {
+			items := make([]summary, 0, len(db.Sources))
+			for _, s := range db.Sources {
+				items = append(items, summary{s.ID, s.Name, s.Hours, len(s.Tags), stats[s.ID]})
+			}
+			state["items"] = items
+		}
+		w.Write(encode(state))
 		return
 	}
 	var c command
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	var change struct {
+		Revision string
+		Items    []customRule
+	}
+	var payload any = &c
+	limit := int64(16 << 10)
+	if rules {
+		payload, limit = &change, 96<<10
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if errors.As(err, new(*http.MaxBytesError)) && rules {
+		fail(413, "规则请求超过 96 KiB")
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&c) != nil || dec.Decode(new(any)) != io.EOF {
+	if err != nil || dec.Decode(payload) != nil || dec.Decode(new(any)) != io.EOF {
 		fail(400, "请求格式或大小无效")
 		return
 	}
-	revision, err := m.update(c, "")
+	var revision string
+	if rules {
+		revision, err = m.saveRules(change.Revision, change.Items)
+	} else {
+		revision, err = m.update(c, "")
+	}
 	if err != nil {
 		code := 400
-		if err == errBusy {
+		if err == errBusy || err == errConflict {
 			code = 409
 		} else if err == errStorage {
 			code = 500
@@ -334,11 +360,7 @@ func (m *manager) update(c command, expected string) (revision string, err error
 	default:
 		return "", errors.New("操作无效")
 	}
-	var panel, trial object
-	if readJSON(m.active()+"/panel.json", &panel) != nil || readJSON(m.active()+"/trial.json", &trial) != nil || !bytes.Equal(encode(panel["outbounds"]), encode(trial["outbounds"])) {
-		return "", errStorage
-	}
-	nodes, err := configuredNodes(panel, db)
+	panel, trial, nodes, err := m.configs(db)
 	if err != nil {
 		return "", err
 	}
@@ -396,10 +418,23 @@ func (m *manager) update(c command, expected string) (revision string, err error
 	if !changed {
 		return "", nil
 	}
-	if exists(m.run+"/stop") || atomicWrite(m.run+"/apply", []byte(db.Revision)) != nil {
+	return m.requestApply(db.Revision)
+}
+
+func (m *manager) requestApply(revision string) (string, error) {
+	if exists(m.run+"/stop") || atomicWrite(m.run+"/apply", []byte(revision)) != nil {
 		return "", errStorage
 	}
-	return db.Revision, nil
+	return revision, nil
+}
+
+func (m *manager) configs(db catalog) (object, object, []object, error) {
+	var panel, trial object
+	if readJSON(m.active()+"/panel.json", &panel) != nil || readJSON(m.active()+"/trial.json", &trial) != nil || !bytes.Equal(encode(panel["outbounds"]), encode(trial["outbounds"])) {
+		return nil, nil, nil, errStorage
+	}
+	nodes, err := configuredNodes(panel, db)
+	return panel, trial, nodes, err
 }
 
 func configuredNodes(panel object, db catalog) ([]object, error) {

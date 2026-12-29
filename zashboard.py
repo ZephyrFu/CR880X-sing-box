@@ -42,6 +42,29 @@ def integrate(src: Path):
            'isRouterBackend(activeBackend.value)\n'
            "        ? <RouterControl key={activeBackend.value.uuid} class={isLargeCtrlsBar.value ? 'w-40' : 'w-24'} />\n"
            '        : '))
+    # RulesCtrl remounts when the list crosses the virtual scrolling threshold. Keep drafts on the page.
+    shutil.copyfile(Path(__file__).with_name('CustomRules.vue'), root / 'components/rules/CustomRules.vue')
+    patch('views/RulesPage.vue',
+          ('    :style="isRuleTable ? padding : undefined"\n  >\n',
+           '    <CustomRules v-if="isRouterBackend(activeBackend)" :key="activeBackend.uuid" '
+           'v-model="customOpen" />\n'),
+          ("import RulesCtrl from '@/components/controls/RulesCtrl'\n",
+           "import CustomRules from '@/components/rules/CustomRules.vue'\n"
+           "import { isRouterBackend } from '@/main'\n"
+           "import { activeBackend } from '@/store/setup'\n"),
+          ("provide('expandedRule', expandedRule)\n",
+           "const customOpen = ref(false)\nprovide('openCustomRules', () => { customOpen.value = true })\n"))
+    patch('components/controls/RulesCtrl.tsx',
+          ("import CtrlsBar from '../common/CtrlsBar.vue'\n",
+           "import { inject } from 'vue'\n"
+           "import { isRouterBackend } from '@/main'\n"
+           "import { activeBackend } from '@/store/setup'\n"),
+          ('    const settingsModel = ref(false)\n',
+           "    const openCustomRules = inject<() => void>('openCustomRules')\n"),
+          ('      const settingsModal = (\n        <>\n',
+           '          {isRouterBackend(activeBackend.value) && (\n'
+           '            <button class="btn btn-sm shrink-0" onClick={openCustomRules}>自定义规则</button>\n'
+           '          )}\n'))
     menu = 'components/settings/backend/BackendSwitch.vue'
     patch(menu,
           ("import BackendStatusDot from '@/components/common/BackendStatusDot.vue'\n",

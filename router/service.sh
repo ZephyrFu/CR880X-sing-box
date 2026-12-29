@@ -144,20 +144,28 @@ udp_preflight() {
         ip -4 route get 198.18.254.1 | grep -q ' via '
 }
 
+udp_main() {
+    routes=$(ip -4 route show table main) || return 1
+    printf '%s\n' "$routes" | grep -v ' dev crudp0 '
+}
+
+udp_chain() {
+    nets=$(awk '$1 ~ /^[0-9]/ { print $1 }' "$1") || return 1
+    iptables -t mangle -A CRPROXY_UDP -p udp -m multiport --dports 53,67,68 -j RETURN || return 1
+    iptables -t mangle -A CRPROXY_UDP -m addrtype ! --dst-type UNICAST -j RETURN || return 1
+    for net in $private_nets 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 198.51.100.0/24 203.0.113.0/24 $nets; do
+        iptables -t mangle -A CRPROXY_UDP -d "$net" -j RETURN || return 1
+    done
+    iptables -t mangle -A CRPROXY_UDP -m conntrack --ctdir ORIGINAL ! --ctstate SNAT,DNAT,INVALID,UNTRACKED \
+        -j MARK --set-xmark "$udp_mark"
+}
+
 udp_setup() {
     udp_preflight || return 1
     ipset create CRPROXY_UDP_OK hash:net family inet hashsize 64 maxelem 1 timeout 20 || return 1
     touch "$run/udp" || return 1
     udp_guard -I && udp_forward -A && iptables -t mangle -N CRPROXY_UDP || return 1
-    iptables -t mangle -A CRPROXY_UDP -p udp -m multiport --dports 53,67,68 -j RETURN || return 1
-    iptables -t mangle -A CRPROXY_UDP -m addrtype ! --dst-type UNICAST -j RETURN || return 1
-    ip -4 route show table main > "$run/main.before" || return 1
-    for net in $private_nets 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 198.51.100.0/24 203.0.113.0/24 \
-        $(awk '$1 ~ /^[0-9]/ { print $1 }' "$run/main.before"); do
-        iptables -t mangle -A CRPROXY_UDP -d "$net" -j RETURN || return 1
-    done
-    iptables -t mangle -A CRPROXY_UDP -m conntrack --ctdir ORIGINAL ! --ctstate SNAT,DNAT,INVALID,UNTRACKED \
-        -j MARK --set-xmark "$udp_mark" || return 1
+    udp_main > "$run/main.before" && udp_chain "$run/main.before" || return 1
     udp_policy add && udp_hook -A && ip -4 rule show > "$run/udp.rules" || return 1
     udp=1
 }
@@ -173,21 +181,81 @@ udp_cleanup() {
     remove_chain mangle CRPROXY_UDP || :
     ipset destroy CRPROXY_UDP_OK 2>/dev/null || :
     udp_guard -D 2>/dev/null || :
-    rm -f "$run/udp"
+    rm -f "$run/udp" "$run/udp.dirty" "$run/main.next"
+    unset udp_candidate
+}
+
+udp_path() {
+    [ -e /sys/class/net/crudp0 ] &&
+        ip -4 route show table "$udp_table" | awk 'NR == 1 && $1 == "default" && $2 == "dev" && $3 == "crudp0" && !/linkdown/ { ok=1 } END { exit !(ok && NR == 1) }' &&
+        [ "$(ip -4 rule show)" = "$(cat "$run/udp.rules")" ] &&
+        udp_hook -C && udp_forward -C && udp_guard -C
+}
+
+udp_wan_change() {
+    reserved=$(ip -4 route show table main match 198.18.254.1/32) || return 1
+    if printf '%s\n' "$reserved" | grep -v ' dev crudp0 ' | grep -qv '^default via '; then return 1; fi
+    marks=$(iptables -t mangle -S) || return 1
+    if printf '%s\n' "$marks" | grep -v '^-A CRPROXY_UDP ' | grep -Eq 'MARK|--mark'; then return 1; fi
+    # Only the gateway, source address and connected prefix of the same WAN may change.
+    awk '
+        FNR == 1 { file++; gateway="" }
+        $1 == "default" {
+            if ($2 != "via" || $4 != "dev" || $5 == "br-lan" || ($0 ~ /linkdown|nexthop/)) exit 1
+            if (!wan) wan=$5
+            if (!gateway) gateway=$3
+            if (wan != $5 || gateway != $3) exit 1
+            $3="GW"
+            for (i=6; i<NF; i++) if ($i == "src") $(i+1)="ADDR"
+        }
+        $2 == "dev" && $3 == wan && $4 == "proto" && $5 == "kernel" && $6 == "scope" && $7 == "link" && $8 == "src" {
+            if ($1 !~ /^[0-9]/ || $1 ~ /^198[.]18[.]254[.]/ || $0 ~ /linkdown/) exit 1
+            connected[file]++
+            $1="WAN"; $9="ADDR"
+        }
+        { count[$0] += (file == 1 ? 1 : -1) }
+        END {
+            if (file != 2 || !gateway || connected[1] != 1 || connected[2] != 1) exit 1
+            for (line in count) if (count[line]) exit 1
+        }' "$run/main.before" "$run/main.next"
 }
 
 udp_ready() {
-    [ -e /sys/class/net/crudp0 ] &&
-        ip -4 route show table "$udp_table" | grep -q '^default dev crudp0' &&
-        [ "$(ip -4 rule show)" = "$(cat "$run/udp.rules")" ] &&
-        [ "$(ip -4 route show table main | grep -v ' dev crudp0 ')" = "$(cat "$run/main.before")" ] &&
-        udp_hook -C && udp_forward -C && udp_guard -C
+    if ! udp_path || ! current_routes=$(udp_main) || [ -z "$current_routes" ]; then
+        unset udp_candidate
+        return 1
+    fi
+    if [ ! -e "$run/udp.dirty" ] && [ "$current_routes" = "$(cat "$run/main.before")" ]; then
+        unset udp_candidate
+        return 0
+    fi
+    [ "${1:-}" = renew ] || return 1
+    if [ "${udp_candidate:-}" != "$current_routes" ]; then
+        udp_candidate=$current_routes
+        return 1
+    fi
+    unset udp_candidate
+    # Never renew a partially rebuilt chain, even if the old WAN comes back.
+    printf '%s\n' "$current_routes" > "$run/main.next" && udp_wan_change &&
+        ipset flush CRPROXY_UDP_OK && touch "$run/udp.dirty" &&
+        iptables -t mangle -F CRPROXY_UDP && udp_chain "$run/main.next" &&
+        udp_path && [ "$(udp_main)" = "$current_routes" ] &&
+        mv "$run/main.next" "$run/main.before" && rm -f "$run/udp.dirty" && return 0
+    rm -f "$run/main.next"
+    return 1
+}
+
+udp_lease() {
+    if [ "$available" -lt "${udp_floor:-16000}" ]; then
+        unset udp_candidate
+        return 1
+    fi
+    udp_ready renew && ipset -exist add CRPROXY_UDP_OK "$cidr" timeout 20
 }
 
 udp_renew() {
     [ "$udp" = 1 ] || return 0
-    if [ "$available" -lt "${udp_floor:-16000}" ] || ! udp_ready ||
-        ! ipset -exist add CRPROXY_UDP_OK "$cidr" timeout 20; then
+    if ! udp_lease; then
         ipset flush CRPROXY_UDP_OK 2>/dev/null || :
         if [ "${udp_floor:-16000}" = 16000 ]; then udp_failures=$(( ${udp_failures:-0} + 1 )); fi
         udp_floor=18000
@@ -204,6 +272,7 @@ udp_renew() {
 }
 
 bypass() {
+    unset udp_candidate
     if [ -e "$run/udp" ]; then ipset flush CRPROXY_UDP_OK 2>/dev/null || :; fi
     ipset flush CRPROXY_OK
     if [ -s "$run/lan6" ]; then ipset flush CRPROXY_DNS6; fi
@@ -268,7 +337,7 @@ ready() {
 
 launch() {
     if [ "$1" = full ] && [ "$udp" = 1 ]; then
-        if launch_core "$@" && ip -4 route add default dev crudp0 table "$udp_table" && udp_ready; then
+        if launch_core "$@" && ip -4 route add default dev crudp0 table "$udp_table" && udp_path; then
             return 0
         fi
         stop_core
@@ -462,6 +531,35 @@ persist_mode() {
     esac
 }
 
+startup_memory() {
+    [ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 46000 ]
+}
+
+boot_ready() {
+    local dev
+    [ -f /tmp/boot_check_done ] && startup_memory && check_lan || return 1
+    for dev in wl0 wl1; do
+        [ -d "/sys/class/net/br-lan/brif/$dev" ] &&
+            [ "$(cat "/sys/class/net/$dev/operstate")" = up ] || return 1
+    done
+    [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] &&
+        ip -4 route show default dev eth0 | grep -q '^default via '
+}
+
+wait_boot() {
+    local since= now
+    while :; do
+        now=$(cut -d. -f1 /proc/uptime)
+        if boot_ready; then
+            since=${since:-$now}
+            if [ "$now" -ge 90 ] && [ $((now - since)) -ge 10 ]; then return 0; fi
+        else
+            since=
+        fi
+        sleep 5
+    done
+}
+
 supervise() {
     base_limit=$GOMEMLIMIT
     mode=panel
@@ -470,7 +568,7 @@ supervise() {
         full_preflight
     fi
     check_lan
-    [ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 46000 ]
+    startup_memory
     if netstat -ln | grep -Eq ':19090 '; then exit 1; fi
     if iptables-save | grep -q CRPROXY; then exit 1; fi
     mkdir "$run"
@@ -527,6 +625,7 @@ supervise() {
 }
 
 case "$1" in
+    boot) wait_boot; supervise ;;
     run) supervise ;;
     stop)
         if [ -d "$run" ]; then

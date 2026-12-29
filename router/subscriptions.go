@@ -30,10 +30,18 @@ type subscription struct {
 	Tags          []string
 }
 
+type customRule struct {
+	Type     string `json:"type"`
+	Value    string `json:"value"`
+	Outbound string `json:"outbound"`
+	Enabled  *bool  `json:"enabled"`
+}
+
 type catalog struct {
 	Revision string
 	Reserved []string
 	Sources  []subscription
+	Rules    []customRule `json:",omitempty"`
 }
 
 func assignTag(n object, used map[string]bool) string {
@@ -63,11 +71,19 @@ func selector(nodes []object) object {
 }
 
 func publicIP(ip netip.Addr) bool {
-	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+	return publicPrefix(netip.PrefixFrom(ip, 32))
+}
+
+func publicPrefix(p netip.Prefix) bool {
+	if !p.IsValid() || !p.Addr().Is4() {
 		return false
 	}
-	for _, block := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4"} {
-		if netip.MustParsePrefix(block).Contains(ip) {
+	for _, block := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+		"192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
+		"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+	} {
+		if netip.MustParsePrefix(block).Overlaps(p) {
 			return false
 		}
 	}
