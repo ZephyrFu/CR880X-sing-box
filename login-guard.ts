@@ -6,6 +6,15 @@ export function isRouterBackend(backend?: Backend): backend is Backend {
     backend.port === (location.port || (location.protocol === 'https:' ? '443' : '80'))
 }
 
+export function returnToLogin() {
+  history.replaceState(null, '', location.pathname + '#/setup')
+  location.reload()
+}
+
+window.addEventListener('pageshow', event => {
+  if (event.persisted && !localStorage.getItem('setup/active-uuid')) returnToLogin()
+})
+
 async function restoreLogin() {
   const uuid = localStorage.getItem('setup/active-uuid')
   if (!uuid) return

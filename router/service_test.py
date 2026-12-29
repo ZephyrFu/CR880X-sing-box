@@ -163,6 +163,66 @@ test "$(grep -c 'route add default dev crudp0 table 10214' calls)" = 2
 ! grep -q 'ipset -exist add' calls
 ''')
 
+    def test_switch_round_trip(self):
+        self.run_shell('''
+base_limit=$GOMEMLIMIT mode=panel
+touch "$home/udp"
+ip() { echo "ip $*" >> calls; }
+full_preflight() { return 0; }
+redirect_ready() { return 0; }
+udp_preflight() { return 0; }
+udp_ready() { return 0; }
+launch_core() { echo "launch $1 $GOMEMLIMIT" >> calls; }
+sync() { :; }
+echo full > "$run/switch"
+switch_mode
+test -f "$home/full" && test -f "$run/udp"
+grep -q 'launch full 14MiB' calls
+available=2000000
+udp_renew
+grep -q 'udp_low_KiB=2000000' "$run/udp.stats"
+publish_status full
+test "$(cat "$run/status")" = 'full tun'
+available=15000
+udp_renew
+publish_status full
+test "$(cat "$run/status")" = 'full bypass'
+publish_status bypass
+test "$(cat "$run/status")" = 'bypass bypass'
+echo panel > "$run/switch"
+switch_mode
+publish_status panel
+test "$(cat "$run/status")" = 'panel off'
+test "$mode" = panel
+test ! -e "$home/full"
+test ! -e "$run/full"
+test ! -e "$run/udp"
+test -f "$home/udp"
+test "$(tail -1 calls)" = 'launch panel 12MiB'
+''')
+
+    def test_switch_preflight_and_start_failure(self):
+        self.run_shell('''
+base_limit=$GOMEMLIMIT mode=panel
+full_preflight() { return "$blocked"; }
+ip() { :; }
+launch() { echo "launch $1" >> calls; test "$1" = panel; }
+echo full > "$run/switch"
+blocked=1
+switch_mode
+test ! -e calls
+test -f "$run/switch.failed"
+blocked=0
+switch_mode
+test -f "$run/switch.failed"
+test ! -f "$home/full"
+test ! -e "$run/full"
+test ! -e "$run/client"
+grep -q 'ipset destroy CRPROXY_OK' calls
+test "$(tail -1 calls)" = 'launch panel'
+test "$mode" = panel
+''')
+
     def test_layouts(self):
         self.run_shell('''
 ready() { return 0; }

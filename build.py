@@ -73,8 +73,11 @@ def panel_sources(src, work):
     hook = 'r.Use(authentication(options.Secret))'
     if code.count(hook) != 1:
         raise ValueError('Unexpected Clash API authentication group')
-    code = code.replace(hook, hook + '\n\t\tr.Handle("/crproxy/subscriptions", SubscriptionHandler(ctx, options))')
-    code += '\nvar SubscriptionHandler func(context.Context, option.ClashAPIOptions) http.Handler\n'
+    code = code.replace(hook, hook + '''
+        manager := RouterHandler(ctx, options)
+        r.Handle("/crproxy/subscriptions", manager)
+        r.Handle("/crproxy/control", manager)''')
+    code += '\nvar RouterHandler func(context.Context, option.ClashAPIOptions) http.Handler\n'
     module = shutil.copytree(src, work / 'sing-box', copy_function=shutil.copyfile)
     (module / server.relative_to(src)).write_text(code)
     files = [ROOT / 'sing-lite.go', ROOT / 'panel.go', ROOT / 'router/manager.go', *SHARED]

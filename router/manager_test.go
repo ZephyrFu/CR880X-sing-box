@@ -265,6 +265,63 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestControl(t *testing.T) {
+	m := fixture(t)
+	call := func(method, origin, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://"+m.host+"/crproxy/control", strings.NewReader(body))
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		m.ServeHTTP(w, req)
+		return w
+	}
+	origin := "http://" + m.host
+	post := func(body string) int { return call("POST", origin, body).Code }
+	const enable = `{"enabled":true}`
+	const disable = `{"enabled":false}`
+	if call("GET", "", "").Code != 503 || call("POST", "", enable).Code != 403 || call("POST", "http://other", enable).Code != 403 {
+		t.Fatal("missing status or invalid origin accepted")
+	}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"false"}`, `{"enabled":true,"cmd":"stop"}`, enable + disable} {
+		if post(body) != 400 || m.busy() {
+			t.Fatal(body)
+		}
+	}
+	status := m.run + "/status"
+	if err := atomicWrite(status, []byte("panel off\n")); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Minute)
+	if os.Chtimes(status, past, past) != nil || post(enable) != 503 || m.busy() {
+		t.Fatal("stale supervisor")
+	}
+	if os.Chtimes(status, time.Now(), time.Now()) != nil || post(disable) != 200 || m.busy() {
+		t.Fatal("idempotent disable")
+	}
+	m.trial = true
+	if post(enable) != 409 {
+		t.Fatal("trial conflict")
+	}
+	m.trial = false
+	if post(enable) != 202 || post(enable) != 409 || api(m, command{}).Code != 409 {
+		t.Fatal("switch not serialized")
+	}
+	data, _ := os.ReadFile(m.run + "/switch")
+	if string(data) != "full" || exists(m.home+"/full") || !m.busy() {
+		t.Fatal("only supervisor may commit mode")
+	}
+	m.slot = ""
+	os.Remove(m.run + "/switch")
+	os.Remove(m.run + "/lock")
+	atomicWrite(m.home+"/full", nil)
+	atomicWrite(status, []byte("bypass bypass\n"))
+	w := call("GET", "", "")
+	var state object
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &state) != nil || state["enabled"] != true || state["mode"] != "bypass" || state["udp"] != "bypass" || api(m, nil).Code != 404 || post(disable) != 202 {
+		t.Fatal("root layout or fallback status", w.Body.String())
+	}
+}
+
 func TestConcurrentTimeout(t *testing.T) {
 	m := fixture(t)
 	entered := make(chan struct{})

@@ -64,27 +64,24 @@ input_rule() {
 }
 
 redirect_guard() {
-    iptables -N CRPROXY_IN
+    iptables -N CRPROXY_IN || return 1
     if [ -f "$run/full" ]; then
-        iptables -A CRPROXY_IN -i lo -p udp --dport 1053 -j ACCEPT
+        iptables -A CRPROXY_IN -i lo -p udp --dport 1053 -j ACCEPT || return 1
     fi
-    iptables -A CRPROXY_IN -i br-lan -s "$client" -m conntrack --ctstate DNAT -j ACCEPT
-    iptables -A CRPROXY_IN -j DROP
-    input_rule -I tcp 1053,12345
-    input_rule -I udp 1053
+    iptables -A CRPROXY_IN -i br-lan -s "$client" -m conntrack --ctstate DNAT -j ACCEPT &&
+        iptables -A CRPROXY_IN -j DROP && input_rule -I tcp 1053,12345 && input_rule -I udp 1053
 }
 
 redirect_client() {
-    iptables -t nat -N CRPROXY_NAT
+    iptables -t nat -N CRPROXY_NAT || return 1
     for proto in tcp udp; do
-        iptables -t nat -A CRPROXY_NAT -p "$proto" --dport 53 -j REDIRECT --to-ports 1053
+        iptables -t nat -A CRPROXY_NAT -p "$proto" --dport 53 -j REDIRECT --to-ports 1053 || return 1
     done
-    iptables -t nat -A CRPROXY_NAT -m addrtype --dst-type LOCAL -j RETURN
+    iptables -t nat -A CRPROXY_NAT -m addrtype --dst-type LOCAL -j RETURN || return 1
     for net in $private_nets; do
-        iptables -t nat -A CRPROXY_NAT -d "$net" -j RETURN
+        iptables -t nat -A CRPROXY_NAT -d "$net" -j RETURN || return 1
     done
-    iptables -t nat -A CRPROXY_NAT -p tcp -j REDIRECT --to-ports 12345
-    redirect_rule -A
+    iptables -t nat -A CRPROXY_NAT -p tcp -j REDIRECT --to-ports 12345 && redirect_rule -A
 }
 
 remove_chain() {
@@ -106,13 +103,12 @@ setup_dns6() {
     lan6=$(ip -6 addr show dev br-lan scope link | awk '$1=="inet6" && !/tentative|dadfailed/ {split($2,a,"/"); print a[1]; exit}')
     [ -n "$lan6" ] || return 0
     if ip6tables -S CRPROXY_IN6 >/dev/null 2>&1; then return 1; fi
-    ipset create CRPROXY_DNS6 hash:ip family inet6 hashsize 64 maxelem 1 timeout 30
-    echo "$lan6" > "$run/lan6"
-    ip6tables -N CRPROXY_IN6
-    ip6tables -A CRPROXY_IN6 -i lo -p udp -j ACCEPT
-    ip6tables -A CRPROXY_IN6 -i br-lan -m conntrack --ctstate DNAT -j ACCEPT
-    ip6tables -A CRPROXY_IN6 -j DROP
-    dns6_rules -I
+    ipset create CRPROXY_DNS6 hash:ip family inet6 hashsize 64 maxelem 1 timeout 30 &&
+        echo "$lan6" > "$run/lan6" &&
+        ip6tables -N CRPROXY_IN6 &&
+        ip6tables -A CRPROXY_IN6 -i lo -p udp -j ACCEPT &&
+        ip6tables -A CRPROXY_IN6 -i br-lan -m conntrack --ctstate DNAT -j ACCEPT &&
+        ip6tables -A CRPROXY_IN6 -j DROP && dns6_rules -I
 }
 
 udp_policy() {
@@ -198,11 +194,13 @@ udp_renew() {
     else
         udp_floor=16000
     fi
-    if [ "$available" -lt "${udp_low:-999999}" ] || [ "${udp_last:-0}" != "$udp_floor" ]; then
-        if [ "$available" -lt "${udp_low:-999999}" ]; then udp_low=$available; fi
-        udp_last=$udp_floor
-        echo "udp_low_KiB=$udp_low udp_suspensions=${udp_failures:-0}" > "$run/udp.stats"
+    if [ -z "${udp_low:-}" ] || [ "$available" -lt "$udp_low" ]; then
+        udp_low=$available
+    elif [ "$udp_last" = "$udp_floor" ]; then
+        return 0
     fi
+    udp_last=$udp_floor
+    echo "udp_low_KiB=$udp_low udp_suspensions=${udp_failures:-0}" > "$run/udp.stats"
 }
 
 bypass() {
@@ -212,7 +210,6 @@ bypass() {
 }
 
 unroute() {
-    if [ -f "$run/full" ]; then bypass || :; fi
     if [ -s "$run/lan6" ]; then
         lan6=$(cat "$run/lan6")
         dns6_rules -D 2>/dev/null || :
@@ -245,18 +242,21 @@ stop_core() {
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     fi
-    rm -f "$run/pid"
+    rm -f "$run/pid" "$run/status"
+}
+
+leave_mode() {
+    if [ -f "$run/full" ]; then bypass || :; fi
+    stop_core
+    udp_cleanup
+    unroute
+    end_trial
+    rm -f "$run/full" "$run/lan6" "$run/udp.stats" "$run/full.json"
+    unset lan6 udp_floor udp_last udp_low udp_failures next_dns
 }
 
 cleanup() {
-    if [ -e "$run/udp" ]; then
-        bypass || :
-        stop_core
-        udp_cleanup
-    fi
-    unroute
-    if [ -s "$run/pid" ]; then stop_core; fi
-    end_trial
+    leave_mode
     api_rule -D 2>/dev/null || :
     remove_chain filter CRPROXY_API
     rm -rf "$run"
@@ -373,6 +373,7 @@ renew() {
         next_probe=0
         next_dns=0
         bypass
+        publish_status bypass
         return
     fi
     if [ "$now" -ge "${next_dns:-0}" ]; then next_dns=$((now + 12)); fi
@@ -381,6 +382,7 @@ renew() {
     if [ -s "$run/lan6" ]; then ipset -exist add CRPROXY_DNS6 "$lan6" timeout 30; fi
     ipset -exist add CRPROXY_OK "$cidr" timeout 30
     udp_renew
+    publish_status full
 }
 
 apply_update() {
@@ -400,14 +402,72 @@ apply_update() {
     rmdir "$run/lock"
 }
 
+full_preflight() {
+    for cmd in lua ipset jsonfilter; do command -v "$cmd" >/dev/null || return 1; done
+    lua -e 'require("socket")' && iptables -t nat -S prerouting_lan_rule >/dev/null || return 1
+    if netstat -ln | grep -Eq ':(1053|12345) '; then return 1; fi
+    if iptables-save | grep -Eq 'CRPROXY_(IN|NAT)'; then return 1; fi
+}
+
+start_mode() {
+    mode=$1
+    export GOMEMLIMIT=$base_limit
+    if [ "$mode" = full ]; then
+        client=$cidr
+        ipset create CRPROXY_OK hash:net family inet hashsize 64 maxelem 1 timeout 30 &&
+            touch "$run/full" && echo "$client" > "$run/client" &&
+            redirect_guard && redirect_client && setup_dns6 || return 1
+        if [ -f "$home/udp" ]; then
+            export GOMEMLIMIT=14MiB
+            udp_setup || udp_cleanup
+        fi
+        next_probe=0
+    fi
+    launch "$mode"
+}
+
+publish_status() {
+    udp_state=off
+    if [ "$1" != panel ] && [ "$1" != trial ] && [ -f "$home/udp" ]; then
+        udp_state=bypass
+        if [ "$1" = full ] && [ "$udp" = 1 ] && [ "$udp_floor" = 16000 ]; then udp_state=tun; fi
+    fi
+    echo "$1 $udp_state" > "$run/status.tmp" && mv "$run/status.tmp" "$run/status"
+}
+
+switch_mode() {
+    target=$(cat "$run/switch")
+    previous=$mode
+    rm -f "$run/switch.failed"
+    if [ "$target" = full ] && ! full_preflight; then
+        touch "$run/switch.failed"
+    elif [ "$target" != "$mode" ]; then
+        leave_mode
+        [ ! -e "$run/stop" ] || return 0
+        if start_mode "$target" && persist_mode; then
+            sync
+        else
+            leave_mode
+            [ ! -e "$run/stop" ] || return 0
+            start_mode "$previous"
+            touch "$run/switch.failed"
+        fi
+    fi
+}
+
+persist_mode() {
+    case "$mode" in
+        full) redirect_ready && touch "$home/full" ;;
+        panel) rm -f "$home/full" ;;
+    esac
+}
+
 supervise() {
+    base_limit=$GOMEMLIMIT
     mode=panel
     if [ -f "$home/full" ]; then
         mode=full
-        for cmd in lua ipset jsonfilter; do command -v "$cmd" >/dev/null; done
-        lua -e 'require("socket")'
-        iptables -t nat -S prerouting_lan_rule >/dev/null
-        if netstat -ln | grep -Eq ':(1053|12345) '; then exit 1; fi
+        full_preflight
     fi
     check_lan
     [ "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 46000 ]
@@ -422,27 +482,15 @@ supervise() {
     tar -xzf "$home/zashboard.tar.gz" -C "$run"
     test -s "$run/ui/index.html"
     api_guard
-    if [ "$mode" = full ]; then
-        ipset create CRPROXY_OK hash:net family inet hashsize 64 maxelem 1 timeout 30
-        touch "$run/full"
-        client=$cidr
-        echo "$client" > "$run/client"
-        redirect_guard
-        redirect_client
-        setup_dns6
-        if [ -f "$home/udp" ]; then
-            export GOMEMLIMIT=14MiB
-            udp_setup || udp_cleanup
-        fi
-        next_probe=0
-    fi
-    launch "$mode"
+    start_mode "$mode"
     while [ ! -e "$run/stop" ]; do
         alive && api_rule -C && check_lan || exit 1
-        if [ -s "$run/apply" ]; then
+        switched=0
+        if [ -s "$run/switch" ]; then
+            switch_mode
+            switched=1
+        elif [ -s "$run/apply" ]; then
             apply_update
-        elif [ "$mode" = full ]; then
-            renew
         elif [ -s "$run/request" ]; then
             mv "$run/request" "$run/client"
             client=$(cat "$run/client")
@@ -453,6 +501,7 @@ supervise() {
             deadline=$(( $(cut -d. -f1 /proc/uptime) + 180 ))
             while [ ! -e "$run/stop" ] && [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ]; do
                 redirect_ready || break
+                publish_status trial
                 sleep 2
             done
             unroute
@@ -461,6 +510,16 @@ supervise() {
             [ ! -e "$run/stop" ] || break
             api_rule -C
             launch panel
+            rmdir "$run/lock"
+        fi
+        [ ! -e "$run/stop" ] || break
+        if [ "$mode" = full ]; then
+            renew
+        else
+            publish_status panel
+        fi
+        if [ "$switched" = 1 ]; then
+            rm -f "$run/switch"
             rmdir "$run/lock"
         fi
         sleep 3
@@ -504,10 +563,10 @@ case "$1" in
         check_lan
         case "$2" in ''|*[!0-9.]*) exit 1 ;; esac
         valid_client "$2"
-        [ ! -e "$run/client" ] && [ ! -e "$run/request" ] || exit 1
-        if netstat -ln | grep -Eq ':(1053|12345) '; then exit 1; fi
         mkdir "$run/lock" || exit 1
-        if ! { echo "$2" > "$run/request.tmp" && mv "$run/request.tmp" "$run/request"; }; then
+        if [ -e "$run/client" ] || [ -e "$run/request" ] || [ -e "$run/stop" ] ||
+            netstat -ln | grep -Eq ':(1053|12345) ' ||
+            ! { echo "$2" > "$run/request.tmp" && mv "$run/request.tmp" "$run/request"; }; then
             rmdir "$run/lock"
             exit 1
         fi

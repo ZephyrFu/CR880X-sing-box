@@ -18,14 +18,17 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-func init() { clashapi.SubscriptionHandler = newManager }
+func init() { clashapi.RouterHandler = newManager }
 
 func newManager(ctx context.Context, opts option.ClashAPIOptions) http.Handler {
 	slot := os.Getenv("CRPROXY_SLOT")
-	if (slot != "a" && slot != "b") || opts.Secret == "" {
+	if (slot != "" && slot != "a" && slot != "b") || opts.Secret == "" {
 		return http.NotFoundHandler()
 	}
 	m := &manager{home: "/etc/crproxy", run: "/tmp/crproxy", slot: slot, host: opts.ExternalController, trial: os.Getenv("CRPROXY_MODE") == "trial", started: time.Now()}
+	if slot == "" {
+		return m
+	}
 	m.validate = func(b []byte) error { _, err := sj.UnmarshalExtendedContext[option.Options](ctx, b); return err }
 	m.selected = func() string {
 		if cache := service.FromContext[adapter.CacheFile](ctx); cache != nil {

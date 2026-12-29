@@ -162,6 +162,62 @@ func (m *manager) schedule(ctx context.Context) {
 	}
 }
 
+func (m *manager) lock() bool {
+	return !m.trial && !m.busy() && os.Mkdir(m.run+"/lock", 0700) == nil
+}
+
+func (m *manager) control(w http.ResponseWriter, r *http.Request, fail func(int, string)) {
+	var target struct{ Enabled *bool }
+	var handedOff bool
+	if r.Method == http.MethodPost {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&target) != nil || target.Enabled == nil || dec.Decode(new(any)) != io.EOF {
+			fail(400, "请选择开启或关闭代理")
+			return
+		}
+		if !m.lock() {
+			fail(409, errBusy.Error())
+			return
+		}
+		defer func() {
+			if !handedOff {
+				os.Remove(m.run + "/lock")
+			}
+		}()
+	}
+	path := m.run + "/status"
+	info, err := os.Stat(path)
+	data, readErr := os.ReadFile(path)
+	mode, udp, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
+	if err != nil || readErr != nil || time.Since(info.ModTime()).Abs() >= 15*time.Second || !ok {
+		fail(503, "暂时无法确认代理状态")
+		return
+	}
+	enabled := exists(m.home + "/full")
+	pending := exists(m.run + "/switch")
+	if target.Enabled != nil {
+		if mode == "trial" || pending || exists(m.run+"/stop") || exists(m.run+"/apply") || exists(m.run+"/request") {
+			fail(409, errBusy.Error())
+			return
+		}
+		if *target.Enabled != enabled {
+			next := "panel"
+			if *target.Enabled {
+				next = "full"
+			}
+			if atomicWrite(m.run+"/switch", []byte(next)) != nil {
+				fail(500, errStorage.Error())
+				return
+			}
+			handedOff = true
+			pending = true
+			w.WriteHeader(202)
+		}
+	}
+	w.Write(encode(object{"mode": mode, "enabled": enabled, "udp": udp, "busy": m.busy(), "pending": pending, "failed": exists(m.run + "/switch.failed")}))
+}
+
 func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -169,6 +225,25 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 	if r.Host != m.host || r.URL.RawQuery != "" || r.Header.Get("Upgrade") != "" || (origin != "" && origin != "http://"+m.host) {
 		fail(403, "来源无效")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		fail(405, "不支持的操作")
+		return
+	}
+	if r.Method == http.MethodPost {
+		typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if origin != "http://"+m.host || typ != "application/json" {
+			fail(403, "请使用同源管理页面")
+			return
+		}
+	}
+	if r.URL.Path == "/crproxy/control" {
+		m.control(w, r, fail)
+		return
+	}
+	if m.slot == "" {
+		fail(404, "当前安装不支持订阅管理")
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -183,15 +258,6 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		failed, _ := os.ReadFile(m.run + "/failed")
 		w.Write(encode(object{"items": items, "revision": db.Revision, "failed": strings.TrimSpace(string(failed)), "trial": m.trial, "busy": m.busy()}))
-		return
-	}
-	if r.Method != http.MethodPost {
-		fail(405, "不支持的操作")
-		return
-	}
-	typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if origin != "http://"+m.host || typ != "application/json" {
-		fail(403, "请使用同源管理页面")
 		return
 	}
 	var c command
@@ -219,7 +285,7 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *manager) update(c command, expected string) (revision string, err error) {
-	if m.trial || m.busy() || os.Mkdir(m.run+"/lock", 0700) != nil {
+	if !m.lock() {
 		return "", errBusy
 	}
 	defer func() {
